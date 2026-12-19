@@ -70,6 +70,10 @@ describe('public/sources.json preset source list', () => {
     expect(taiwanLive.length).toBeGreaterThanOrEqual(4);
     expect(taiwanLive.every((l) => Boolean(l.epg))).toBe(true);
 
+    const japanLive = json.liveSources.filter((l) => l.name.includes('日本'));
+    expect(japanLive.length).toBeGreaterThanOrEqual(2);
+    expect(japanLive.every((l) => Boolean(l.epg))).toBe(true);
+
     const animeVod = json.sources.filter((s) => /動漫|國漫/.test(s.name));
     expect(animeVod.length).toBeGreaterThanOrEqual(3);
 

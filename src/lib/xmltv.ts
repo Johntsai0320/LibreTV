@@ -144,3 +144,58 @@ export function currentAndNext(
   }
   return { current, next };
 }
+
+/**
+ * 常见日本地上波/国际台 tvg-id 别名映射：
+ * Free-TV 使用呼号 ID（如 JOAKDTV.jp），epgshare01 JP2 使用日文台名 ID（如 NHK東京　総合.jp），
+ * iptv-org 则使用英文 ID（如 NHKGeneralTV.jp@JOJGDTV）。仅在精确匹配未命中时作为回退。
+ */
+const EPG_CHANNEL_ALIASES: Record<string, readonly string[]> = {
+  'JOAKDTV.jp': ['NHK東京　総合.jp', 'NHKGeneralTV.jp'],
+  'NHKGeneralTV.jp': ['NHK東京　総合.jp', 'JOAKDTV.jp'],
+  'JOABDTV.jp': ['NHK東京　教育.jp', 'NHKEducationalTV.jp'],
+  'NHKEducationalTV.jp': ['NHK東京　教育.jp', 'JOABDTV.jp'],
+  'JOAXDTV.jp': ['日本テレビ.jp', 'NipponTV.jp'],
+  'NipponTV.jp': ['日本テレビ.jp', 'JOAXDTV.jp'],
+  'JOEXDTV.jp': ['テレビ朝日.jp', 'TVAsahi.jp'],
+  'TVAsahi.jp': ['テレビ朝日.jp', 'JOEXDTV.jp'],
+  'JORXDTV.jp': ['TBS.jp', 'TBSChannel.jp'],
+  'TBS.jp': ['JORXDTV.jp'],
+  'JOTXDTV.jp': ['テレ東.jp', 'TVTokyo.jp'],
+  'TVTokyo.jp': ['テレ東.jp', 'JOTXDTV.jp'],
+  'JOCXDTV.jp': ['フジテレビ.jp', 'FujiTV.jp'],
+  'FujiTV.jp': ['フジテレビ.jp', 'JOCXDTV.jp'],
+  'NHKWorldJapan.jp': ['NHKワールド.JAPAN.jp'],
+  'NHKワールド.JAPAN.jp': ['NHKWorldJapan.jp'],
+};
+
+/**
+ * 按频道 tvg-id 查询节目单：
+ * 1. 精确匹配；
+ * 2. 去除 iptv-org 常见的 `@SD` / `@HD` / `@JOJGDTV` 等画质/地方台后缀；
+ * 3. 查找常见呼号/区域别名。
+ */
+export function resolveEpgPrograms(
+  programMap: Map<string, EpgProgram[]>,
+  channelId: string
+): EpgProgram[] {
+  const exact = programMap.get(channelId);
+  if (exact && exact.length > 0) return exact;
+
+  const atIdx = channelId.indexOf('@');
+  const baseId = atIdx > 0 ? channelId.slice(0, atIdx) : channelId;
+  if (baseId !== channelId) {
+    const byBase = programMap.get(baseId);
+    if (byBase && byBase.length > 0) return byBase;
+  }
+
+  const aliases = EPG_CHANNEL_ALIASES[channelId] ?? EPG_CHANNEL_ALIASES[baseId];
+  if (aliases) {
+    for (const alias of aliases) {
+      const hit = programMap.get(alias);
+      if (hit && hit.length > 0) return hit;
+    }
+  }
+  return [];
+}
+

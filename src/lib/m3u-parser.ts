@@ -1,4 +1,5 @@
 import type { LiveChannel } from './types';
+import { resolveLiveReferer } from './live-headers';
 import { parseYouTubeLiveTarget } from './youtube';
 
 /**
@@ -133,7 +134,10 @@ export function parseM3u(content: string, baseUrl?: string): LiveChannel[] {
     const attrs = cur?.attrs ?? {};
     const tvgId = attrs['tvg-id'] || undefined;
     const logo = attrs['tvg-logo'] ? normalizeStreamUrl(attrs['tvg-logo'], baseUrl) : undefined;
-    const referrer = cur?.extReferrer || (attrs['http-referrer'] ? normalizeStreamUrl(attrs['http-referrer'], baseUrl) : undefined);
+    const explicitReferrer =
+      cur?.extReferrer ||
+      (attrs['http-referrer'] ? normalizeStreamUrl(attrs['http-referrer'], baseUrl) : undefined);
+    const referrer = resolveLiveReferer(url, explicitReferrer);
     const userAgent = cur?.extUserAgent || sanitizeUserAgent(attrs['http-user-agent']);
     const name = cur?.title || nameFromUrl(url);
     channels.push({

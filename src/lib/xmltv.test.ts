@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { gzipSync } from 'node:zlib';
-import { currentAndNext, parseXmltv, parseXmltvTime } from './xmltv';
+import { currentAndNext, parseXmltv, parseXmltvTime, resolveEpgPrograms } from './xmltv';
 
 // 固定「当前时间」：2024-06-01T12:00:00Z
 const NOW = Date.UTC(2024, 5, 1, 12, 0, 0);
@@ -116,5 +116,29 @@ describe('currentAndNext', () => {
 
   it('空列表返回空对象', () => {
     expect(currentAndNext([], NOW)).toEqual({ current: undefined, next: undefined });
+  });
+});
+
+describe('resolveEpgPrograms', () => {
+  const jpXml = `<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <programme start="20240601113000 +0000" stop="20240601123000 +0000" channel="NHK東京　総合.jp">
+    <title lang="ja">NHKニュース</title>
+  </programme>
+  <programme start="20240601113000 +0000" stop="20240601123000 +0000" channel="NHKGeneralTV.jp">
+    <title lang="en">NHK News</title>
+  </programme>
+</tv>`;
+
+  it('优先精确匹配，未命中时剥离 @ 后缀并查找日本台呼号别名', () => {
+    const map = parseXmltv(jpXml, undefined, NOW);
+    // 精确匹配
+    expect(resolveEpgPrograms(map, 'NHK東京　総合.jp')[0]?.title).toBe('NHKニュース');
+    // 剥离 iptv-org 的 @JOJGDTV 后缀
+    expect(resolveEpgPrograms(map, 'NHKGeneralTV.jp@JOJGDTV')[0]?.title).toBe('NHK News');
+    // Free-TV 呼号 JOAKDTV.jp 映射到 epgshare01 JP2 的 NHK東京　総合.jp
+    expect(resolveEpgPrograms(map, 'JOAKDTV.jp')[0]?.title).toBe('NHKニュース');
+    // 未知频道返回空数组
+    expect(resolveEpgPrograms(map, 'Unknown.jp')).toEqual([]);
   });
 });

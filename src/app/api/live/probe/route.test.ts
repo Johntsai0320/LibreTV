@@ -354,4 +354,28 @@ describe('POST /api/live/probe', () => {
     expect(line.ok).toBe(false);
     expect(String(line.error)).toContain('MPEG-DASH');
   });
+
+  it('*.mov3.co 未顯式傳入 headers 時自動補上 https://mov3.co/ Referer 通過測活', async () => {
+    const seenReferers: Array<string | undefined> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const h = (init?.headers ?? {}) as Record<string, string>;
+        seenReferers.push(h.Referer);
+        if (h.Referer !== 'https://mov3.co/') {
+          return new Response('forbidden', { status: 403 });
+        }
+        if (url.includes('tvasahi.m3u8')) return jsonRes(MEDIA, 'application/vnd.apple.mpegurl');
+        return new Response('x', { status: 206, headers: { 'content-type': 'video/mp2t' } });
+      })
+    );
+
+    const res = await POST(makeRequest(['https://tvasahi.mov3.co/hls/tvasahi.m3u8'], true));
+    const [line] = await readNdjson(res);
+    expect(line.ok).toBe(true);
+    expect(line.level).toBe('segment');
+    expect(seenReferers.length).toBeGreaterThan(0);
+    expect(seenReferers.every((r) => r === 'https://mov3.co/')).toBe(true);
+  });
 });

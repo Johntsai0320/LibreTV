@@ -4,7 +4,7 @@ import { checkLiveUrlAllowed } from '@/lib/ssrf';
 import { fetchUpstream } from '@/lib/fetch-utils';
 import { getLiveCache, setLiveCache } from '@/lib/live-cache';
 import { readBufferWithLimit } from '@/lib/response-limit';
-import { currentAndNext, parseXmltv } from '@/lib/xmltv';
+import { currentAndNext, parseXmltv, resolveEpgPrograms } from '@/lib/xmltv';
 import type { EpgProgram } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -53,7 +53,7 @@ export async function GET(req: Request) {
     }
   }
 
-  const programs = programMap.get(channel) ?? [];
+  const programs = resolveEpgPrograms(programMap, channel);
   const { current, next } = currentAndNext(programs);
 
   return NextResponse.json(

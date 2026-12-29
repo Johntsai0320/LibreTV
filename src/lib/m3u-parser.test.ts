@@ -158,4 +158,13 @@ https://www.youtube.com/watch?v=dZp87qnWelE`;
     expect(channels).toHaveLength(1);
     expect(channels[0].name).toBe('有效台');
   });
+
+  it('*.mov3.co 頻道未附帶 http-referrer 時自動補上 https://mov3.co/', () => {
+    const m3u = `#EXTM3U
+#EXTINF:-1 tvg-id="JOAKDTV.jp" group-title="日本 / Japan",NHK総合 (東京) Ⓖ
+https://nhk4.mov3.co/hls/nhk.m3u8`;
+    const channels = parseM3u(m3u);
+    expect(channels).toHaveLength(1);
+    expect(channels[0].referrer).toBe('https://mov3.co/');
+  });
 });

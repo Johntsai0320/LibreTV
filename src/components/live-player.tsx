@@ -7,6 +7,7 @@ import { Spinner } from './states';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
 import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
+import { resolveLiveReferer } from '@/lib/live-headers';
 import { parseYouTubeLiveTarget } from '@/lib/youtube';
 
 /**
@@ -146,8 +147,9 @@ export function LivePlayer({
     let destroyed = false;
     /** 原生播放注册的 error 监听清理函数（切台/销毁时调用） */
     let nativeCleanup: (() => void) | null = null;
-    const mustProxy = Boolean(referrer || userAgent);
-    const proxiedEntry = proxyUrl(url, referrer, userAgent);
+    const effectiveReferrer = resolveLiveReferer(url, referrer);
+    const mustProxy = Boolean(effectiveReferrer || userAgent);
+    const proxiedEntry = proxyUrl(url, effectiveReferrer, userAgent);
 
     const cleanupEngines = () => {
       hlsRef.current?.destroy();

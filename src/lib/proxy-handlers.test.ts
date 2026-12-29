@@ -155,4 +155,39 @@ describe('proxy-handlers 安全加固', () => {
     const body = await res.text();
     expect(body).toContain('/api/live/stream?url=');
   });
+
+  it('*.mov3.co 未傳 ref 參數時自動補上 https://mov3.co/ 並在改寫分片時延續', async () => {
+    state.finalUrl = 'https://nhk4.mov3.co/hls/nhk.m3u8';
+    state.responseFactory = () =>
+      new Response('#EXTM3U\n#EXTINF:5.0,\nnhk-1.ts\n', {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+
+    const reqUrl =
+      'https://local.test/api/live/stream?url=' +
+      encodeURIComponent('https://nhk4.mov3.co/hls/nhk.m3u8');
+
+    const res = await handleLiveStreamRequest(
+      makeAuthedRequest(reqUrl),
+      'https://nhk4.mov3.co/hls/nhk.m3u8'
+    );
+    expect(res.status).toBe(200);
+    expect(fetchWithSafeRedirects).toHaveBeenCalledWith(
+      'https://nhk4.mov3.co/hls/nhk.m3u8',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Referer: 'https://mov3.co/',
+        }),
+      }),
+      expect.any(Object)
+    );
+    const body = await res.text();
+    expect(body).toContain(
+      '/api/live/stream?url=' +
+        encodeURIComponent('https://nhk4.mov3.co/hls/nhk-1.ts') +
+        '&ref=' +
+        encodeURIComponent('https://mov3.co/')
+    );
+  });
 });

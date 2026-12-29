@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { fetchUpstreamWithMeta } from '@/lib/fetch-utils';
 import { withHostLimit } from '@/lib/host-gate';
+import { resolveLiveReferer } from '@/lib/live-headers';
 import { parseYouTubeLiveTarget } from '@/lib/youtube';
 
 export const runtime = 'nodejs';
@@ -343,7 +344,7 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
   const deadline = start + URL_BUDGET_MS;
   const remaining = () => deadline - performance.now();
 
-  const referer = headerSpec?.referrer || refererOf(url);
+  const referer = resolveLiveReferer(url, headerSpec?.referrer) || refererOf(url);
   const userAgent = headerSpec?.userAgent;
   const timeout = () => Math.min(LEVEL_TIMEOUT_MS, Math.max(500, Math.round(remaining())));
 

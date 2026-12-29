@@ -3,6 +3,7 @@ import { guardRequest, jsonError } from '@/lib/api-guard';
 import { checkLiveUrlAllowed, isBlockedByDNS, isValidProxyUrl } from '@/lib/ssrf';
 import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
 import { rewriteM3u8, LIVE_STREAM_BASE } from '@/lib/m3u8';
+import { resolveLiveReferer } from '@/lib/live-headers';
 import { PayloadTooLargeError, readTextWithLimit } from '@/lib/response-limit';
 
 /**
@@ -212,7 +213,7 @@ export async function handleLiveStreamRequest(req: Request, targetUrl: string): 
       return null;
     }
   })();
-  const refHeader = sanitizeHeaderUrl(reqSearchParams?.get('ref') ?? null);
+  const refHeader = resolveLiveReferer(targetUrl, sanitizeHeaderUrl(reqSearchParams?.get('ref') ?? null));
   const uaHeader = sanitizeHeaderUa(reqSearchParams?.get('ua') ?? null);
 
   const controller = new AbortController();

@@ -167,6 +167,8 @@ const EPG_CHANNEL_ALIASES: Record<string, readonly string[]> = {
   'FujiTV.jp': ['フジテレビ.jp', 'JOCXDTV.jp'],
   'NHKWorldJapan.jp': ['NHKワールド.JAPAN.jp'],
   'NHKワールド.JAPAN.jp': ['NHKWorldJapan.jp'],
+  'NHK総合': ['NHK東京　総合.jp', 'NHKGeneralTV.jp', 'JOAKDTV.jp'],
+  'NHK WORLD-JAPAN': ['NHKワールド.JAPAN.jp', 'NHKWorldJapan.jp'],
 };
 
 /**

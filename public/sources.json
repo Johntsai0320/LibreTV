@@ -412,6 +412,11 @@
       "url": "https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u"
     },
     {
+      "name": "日本高畫質直播 (icehoney 含 NHK総合 1080p / 節目表)",
+      "url": "https://iptv.icehoney.me/jp.m3u",
+      "epg": "https://epgshare01.online/epgshare01/epg_ripper_JP2.xml.gz"
+    },
+    {
       "name": "日本電視頻道 (iptv-org 含節目表)",
       "url": "https://iptv-org.github.io/iptv/countries/jp.m3u",
       "epg": "https://dearbulut.github.io/iptv/epg/guide.xml.gz"

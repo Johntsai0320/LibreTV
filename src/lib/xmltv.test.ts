@@ -138,6 +138,8 @@ describe('resolveEpgPrograms', () => {
     expect(resolveEpgPrograms(map, 'NHKGeneralTV.jp@JOJGDTV')[0]?.title).toBe('NHK News');
     // Free-TV 呼号 JOAKDTV.jp 映射到 epgshare01 JP2 的 NHK東京　総合.jp
     expect(resolveEpgPrograms(map, 'JOAKDTV.jp')[0]?.title).toBe('NHKニュース');
+    // icehoney 播放列表使用的 NHK総合 同样映射到 NHK東京　総合.jp
+    expect(resolveEpgPrograms(map, 'NHK総合')[0]?.title).toBe('NHKニュース');
     // 未知频道返回空数组
     expect(resolveEpgPrograms(map, 'Unknown.jp')).toEqual([]);
   });

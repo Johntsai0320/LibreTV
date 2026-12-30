@@ -8,18 +8,25 @@ import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
 import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 import { resolveLiveReferer } from '@/lib/live-headers';
+import {
+  buildHlsQualityOptions,
+  detectEngineFromUrl,
+  formatResolutionBadge,
+  sniffLiveStreamEngine,
+} from '@/lib/live-stream-sniff';
 import { parseYouTubeLiveTarget } from '@/lib/youtube';
 
 /**
  * 直播播放器：与点播 player-shell 完全独立。
  * - 引擎分发：YouTube 直播页 → youtube-nocookie iframe 嵌入（或引導外部開啟）；
- *   .m3u8 → hls.js（直播参数）；.flv / .ts → mpegts.js（动态加载，按需 ~150KB）；
+ *   .m3u8 → hls.js（直播参数 + 多码率画质选择器）；.flv / .ts → mpegts.js（动态加载，按需 ~150KB）；
  *   mp4/webm 等原生容器 → <video> 直接播放；
- * - 无扩展名的地址（如 /channel/xxx?token=...）默认按 HLS 处理，
+ * - 无扩展名的地址（如 /stream/nhkg_avc_1080p）先轻量嗅探 Content-Type / 首包魔数，
+ *   再直接分发给 mpegts.js / hls.js / 原生播放，避免 raw MPEG-TS 誤入 hls.js 等到超时；
  *   HLS 直连与代理均失败后**回退原生播放**一次（覆盖"内容是 MP4 却无 .m3u8 后缀"的源）；
  * - 带 Referer/User-Agent 的频道直接走 /api/live/stream 代理通道（浏览器不允许前端设置受限请求头）；
  *   其余频道直连优先，失败自动切换到 /api/live/stream 代理通道重试一次；
- * - 直播态 UI：无进度条、无倍速、无截图、无连播。
+ * - 直播态 UI：无进度条、无倍速、无截图、无连播，右上角 LIVE 徽章附带实时分辨率。
  */
 
 /** 代理地址前缀（新旧形式 /api/live/stream/… 与 /api/live/stream?url=… 的共同前缀，用于防二次代理） */
@@ -37,18 +44,6 @@ export function isMpegTsUrl(url: string): boolean {
 
 export function isDashUrl(url: string): boolean {
   return /\.mpd(\?|$)|format=mpd/i.test(url);
-}
-
-/** 浏览器原生可播的直链容器（非 HLS/FLV/TS） */
-const NATIVE_MEDIA_RE = /\.(mp4|m4v|webm|ogv|ogg|mov)(\?|$)/i;
-
-type Engine = 'hls' | 'flv' | 'mpegts' | 'native';
-
-function engineOf(url: string): Engine {
-  if (isFlvUrl(url)) return 'flv';
-  if (isMpegTsUrl(url)) return 'mpegts';
-  if (NATIVE_MEDIA_RE.test(url)) return 'native';
-  return 'hls';
 }
 
 function proxyUrl(url: string, referrer?: string, userAgent?: string): string {
@@ -89,6 +84,8 @@ export function LivePlayer({
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
   const [loading, setLoading] = useState(true);
+  // 实时播放分辨率徽章（如 1080p / 720p / 540p）
+  const [resolution, setResolution] = useState('');
   // 手动重试计数：变化时重建整个播放器实例（比 location.reload() 轻得多）
   const [retryNonce, setRetryNonce] = useState(0);
   // 起播前的品牌占位图（与点播 player-shell 共用 /player-poster.png），实际开始播放后隐藏
@@ -125,6 +122,7 @@ export function LivePlayer({
 
   useEffect(() => {
     if (!url) return;
+    setResolution('');
     if (ytTarget) {
       setShowPoster(false);
       setLoading(false);
@@ -147,11 +145,24 @@ export function LivePlayer({
     let destroyed = false;
     /** 原生播放注册的 error 监听清理函数（切台/销毁时调用） */
     let nativeCleanup: (() => void) | null = null;
+    /** 无扩展名流嗅探请求控制器（切台/销毁时中断，避免过期嗅探回调覆盖新频道） */
+    let sniffController: AbortController | null = null;
     const effectiveReferrer = resolveLiveReferer(url, referrer);
     const mustProxy = Boolean(effectiveReferrer || userAgent);
     const proxiedEntry = proxyUrl(url, effectiveReferrer, userAgent);
 
+    const removeQualityControl = () => {
+      try {
+        if (artRef.current?.controls?.['live-quality']) {
+          artRef.current.controls.remove('live-quality');
+        }
+      } catch { /* 忽略 */ }
+    };
+
     const cleanupEngines = () => {
+      sniffController?.abort();
+      sniffController = null;
+      removeQualityControl();
       hlsRef.current?.destroy();
       hlsRef.current = null;
       if (mpegtsRef.current) {
@@ -208,6 +219,8 @@ export function LivePlayer({
         backBufferLength: 30,
         maxBufferLength: 20,
         maxMaxBufferLength: 40,
+        abrEwmaDefaultEstimate: 5_000_000,
+        capLevelToPlayerSize: false,
         manifestLoadingMaxRetry: 2,
         manifestLoadingRetryDelay: 1000,
         fragLoadingMaxRetry: 4,
@@ -225,6 +238,29 @@ export function LivePlayer({
           if (!support) {
             showHint('该频道为 H.265 编码，当前浏览器可能无法解码，建议用 Edge/Safari');
           }
+        }
+        const qualityOptions = buildHlsQualityOptions(manifestData.levels || []);
+        if (qualityOptions.length > 0 && artRef.current?.controls) {
+          artRef.current.controls.update({
+            name: 'live-quality',
+            position: 'right',
+            index: 10,
+            style: { marginRight: '10px', fontSize: '12px' },
+            html: '自动',
+            tooltip: '画质',
+            selector: qualityOptions.map((opt) => ({
+              default: Boolean(opt.isDefault),
+              html: opt.label,
+              value: opt.levelIndex,
+            })),
+            onSelect: (item: { html: string; value?: number | string }) => {
+              const idx = Number(item.value);
+              if (hlsRef.current && Number.isInteger(idx)) {
+                hlsRef.current.currentLevel = idx;
+              }
+              return item.html;
+            },
+          });
         }
         video.play().catch(() => {});
       });
@@ -304,9 +340,11 @@ export function LivePlayer({
         },
         {
           enableWorker: false,
-          enableStashBuffer: false,
-          stashInitialSize: 128,
+          enableStashBuffer: streamType === 'mpegts',
+          ...(streamType === 'flv' ? { stashInitialSize: 128 * 1024 } : {}),
           liveBufferLatencyChasing: true,
+          liveBufferLatencyMaxLatency: streamType === 'mpegts' ? 5 : 1.5,
+          liveBufferLatencyMinRemain: streamType === 'mpegts' ? 1.5 : 0.5,
           lazyLoad: false,
         }
       );
@@ -325,7 +363,34 @@ export function LivePlayer({
       player.play().catch(() => {});
     };
 
-    const engine = engineOf(url);
+    const setupAuto = async (video: HTMLVideoElement) => {
+      sniffController?.abort();
+      const ac = new AbortController();
+      sniffController = ac;
+      let targetUrl = initialUrl;
+      let allowProxyFallback = !mustProxy;
+      let sniff = await sniffLiveStreamEngine(targetUrl, ac.signal);
+      if (disposed || destroyed || ac.signal.aborted) return;
+      if (sniff.networkFailed && allowProxyFallback && !targetUrl.startsWith(STREAM_PROXY_PREFIX)) {
+        showHint('直连失败，改用代理重试...');
+        targetUrl = proxiedEntry;
+        allowProxyFallback = false;
+        sniff = await sniffLiveStreamEngine(targetUrl, ac.signal);
+        if (disposed || destroyed || ac.signal.aborted) return;
+      }
+      if (sniffController === ac) sniffController = null;
+      if (sniff.engine === 'mpegts') {
+        void setupMpegts(video, targetUrl, 'mpegts', allowProxyFallback);
+      } else if (sniff.engine === 'flv') {
+        void setupMpegts(video, targetUrl, 'flv', allowProxyFallback);
+      } else if (sniff.engine === 'native') {
+        setupNative(video, targetUrl, allowProxyFallback);
+      } else {
+        setupHls(video, targetUrl, allowProxyFallback ? 'direct' : 'proxy');
+      }
+    };
+
+    const urlEngine = detectEngineFromUrl(url);
     const initialUrl = mustProxy ? proxiedEntry : url;
     // 上一台/下一台：注册到播放器控制条（普通态与全屏均可见），未传不显示
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -360,8 +425,17 @@ export function LivePlayer({
     const art = new Artplayer({
       container: containerRef.current,
       url: initialUrl,
-      // 原生容器统一用 'mp4'（仅用于选择处理函数，实际容器由浏览器嗅探）
-      type: engine === 'flv' ? 'flv' : engine === 'mpegts' ? 'mpegts' : engine === 'native' ? 'mp4' : 'm3u8',
+      // 原生容器统一用 'mp4'；无扩展名地址先走 'auto' 嗅探真实容器
+      type:
+        urlEngine === 'flv'
+          ? 'flv'
+          : urlEngine === 'mpegts'
+            ? 'mpegts'
+            : urlEngine === 'native'
+              ? 'mp4'
+              : urlEngine === 'hls'
+                ? 'm3u8'
+                : 'auto',
       volume: 0.9,
       autoplay: true,
       // —— 直播态：关闭点播专属能力 ——
@@ -395,15 +469,24 @@ export function LivePlayer({
         mp4: (video: HTMLVideoElement) => {
           setupNative(video, initialUrl, !mustProxy);
         },
+        auto: (video: HTMLVideoElement) => {
+          void setupAuto(video);
+        },
       },
     });
     artRef.current = art;
+    const syncResolution = () => {
+      const badge = formatResolutionBadge(art.video?.videoHeight || 0);
+      if (badge) setResolution(badge);
+    };
     art.on('video:loadedmetadata', () => {
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (art as any).title = title;
       } catch { /* 忽略 */ }
+      syncResolution();
     });
+    art.on('video:resize', syncResolution);
     art.on('video:playing', () => {
       playbackStarted = true;
       setLoading(false);
@@ -507,11 +590,13 @@ export function LivePlayer({
           }}
         />
       )}
-      {/* LIVE 呼吸标识 */}
+      {/* LIVE 呼吸标识（附带实时分辨率徽章） */}
       {!error && !canEmbedYouTube && (
         <div className="absolute top-3 right-3 flex items-center gap-1.5 bg-black/60 px-2 py-1 rounded-full pointer-events-none">
           <span className="live-dot" />
-          <span className="text-[10px] font-semibold text-white tracking-wider">LIVE</span>
+          <span className="text-[10px] font-semibold text-white tracking-wider">
+            {resolution ? `LIVE · ${resolution}` : 'LIVE'}
+          </span>
         </div>
       )}
       {/* 换台 OSD：频道名（全屏内同样可见） */}

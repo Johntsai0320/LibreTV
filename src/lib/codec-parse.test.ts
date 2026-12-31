@@ -277,6 +277,27 @@ describe('parseTsVideoResolution', () => {
     expect(parseTsVideoResolution(ts)).toBeUndefined();
   });
 
+  it('超过 256KB 视频 ES 且前置超过 64 个非 SPS NAL 时仍能解析 SPS', () => {
+    const dummyNal = new Uint8Array(4096).fill(0xaa);
+    dummyNal.set([0x00, 0x00, 0x01, 0x41], 0);
+    // 70 个 4KB 非 SPS NAL（合计 ~280KB），模拟直播流中途接入 GOP
+    const dummyPackets = Array.from({ length: 70 }, () => packetize(0x0100, buildPes(dummyNal))).flat();
+    const sps = buildSps({ widthInMbs: 90, heightInMapUnits: 68, cropBottom: 4 });
+    const spsEs = concat([
+      new Uint8Array([0x00, 0x00, 0x00, 0x01]),
+      concat([new Uint8Array([0x67]), sps]),
+      new Uint8Array([0x00, 0x00, 0x00, 0x01]),
+      new Uint8Array([0x68, 0xeb, 0xe3, 0xcb]),
+    ]);
+    const ts = concat([
+      buildTsPacket(0x0000, buildPat(0x1000), true),
+      buildTsPacket(0x1000, buildPmt(0x0100), true),
+      ...dummyPackets,
+      ...packetize(0x0100, buildPes(spsEs)),
+    ]);
+    expect(parseTsVideoResolution(ts)).toEqual({ width: 1440, height: 1080 });
+  });
+
   it('不是 TS 流时返回 undefined', () => {
     expect(parseTsVideoResolution(new Uint8Array(600).fill(0x5a))).toBeUndefined();
     expect(parseTsVideoResolution(new Uint8Array(0))).toBeUndefined();

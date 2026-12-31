@@ -152,6 +152,11 @@ export interface LiveProbeEntry {
   timedOut?: boolean;
   /** 分片吞吐估算（kbps）：低于阈值的源前端标记为「源限速」琥珀色 */
   kbps?: number;
+  /** 视频宽高（来自测活或播放实测） */
+  width?: number;
+  height?: number;
+  /** 画质来源：play（播放器解码实测）优先于 probe（服务端探测） */
+  qualityFrom?: 'play' | 'probe';
   /** 测活时间戳（epoch ms），配合 TTL 判断有效性 */
   timestamp: number;
 }
@@ -290,6 +295,8 @@ interface AppState extends AppSettings {
   clearLiveRecent: () => void;
   /** 合并写入测活结果，并顺带清理过期条目 */
   setLiveProbeResults: (entries: Record<string, LiveProbeEntry>) => void;
+  /** 记录直播播放器解码实测分辨率（优先级高于测活探测值） */
+  recordLivePlaybackQuality: (url: string, width: number, height: number) => void;
   clearLiveProbeResults: () => void;
   /**
    * 记录一次搜索的逐源健康度；连续失败/超时达到阈值即暂停该源参与搜索。
@@ -755,11 +762,53 @@ export const useAppStore = create<AppState>()(
         for (const [url, e] of Object.entries(get().liveProbeResults)) {
           if (now - e.timestamp < LIVE_PROBE_TTL_MS) next[url] = e;
         }
-        for (const [url, e] of Object.entries(entries)) next[url] = e;
+        const toSave: Record<string, LiveProbeEntry> = {};
+        for (const [url, e] of Object.entries(entries)) {
+          const prev = next[url];
+          const merged =
+            prev?.qualityFrom === 'play' && prev.height && e.ok && !e.height
+              ? { ...e, width: prev.width, height: prev.height, qualityFrom: 'play' as const }
+              : e;
+          next[url] = merged;
+          toSave[url] = merged;
+        }
         set({ liveProbeResults: next });
         // 只落库本批新增（按键覆盖），过期行由 hydrateLiveProbeResults 启动时清理；
         // IndexedDB 不可用（隐私模式等）时静默放弃持久化，不影响本会话使用
-        saveLiveProbeResults(entries).catch(() => {});
+        saveLiveProbeResults(toSave).catch(() => {});
+      },
+
+      recordLivePlaybackQuality: (url, width, height) => {
+        if (!url || !Number.isFinite(height) || height <= 0) return;
+        const w = Number.isFinite(width) && width > 0 ? Math.round(width) : undefined;
+        const h = Math.round(height);
+        const now = Date.now();
+        const prev = get().liveProbeResults[url];
+        if (
+          prev &&
+          prev.ok &&
+          prev.qualityFrom === 'play' &&
+          prev.height === h &&
+          prev.width === w &&
+          now - prev.timestamp < LIVE_PROBE_TTL_MS
+        ) {
+          return;
+        }
+        const entry: LiveProbeEntry = {
+          ...(prev && now - prev.timestamp < LIVE_PROBE_TTL_MS ? prev : {}),
+          ok: true,
+          level: 'segment',
+          error: undefined,
+          timedOut: undefined,
+          width: w,
+          height: h,
+          qualityFrom: 'play',
+          timestamp: now,
+        };
+        set((state) => ({
+          liveProbeResults: { ...state.liveProbeResults, [url]: entry },
+        }));
+        saveLiveProbeResults({ [url]: entry }).catch(() => {});
       },
 
       clearLiveProbeResults: () => {

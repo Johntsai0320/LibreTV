@@ -700,3 +700,50 @@ describe('R18 过滤与成人源联动', () => {
     expect(store().selectedKeys).toEqual(['normal_0', 'env_adult']);
   });
 });
+
+describe('直播播放画质持久化', () => {
+  const chUrl = 'https://live.example.com/nhk';
+
+  beforeEach(() => {
+    useAppStore.setState({ liveProbeResults: {} });
+  });
+
+  it('recordLivePlaybackQuality 创建并更新实测分辨率，相同值重复写入为 no-op', () => {
+    store().recordLivePlaybackQuality(chUrl, 1440, 1080);
+    const first = store().liveProbeResults[chUrl];
+    expect(first).toMatchObject({
+      ok: true,
+      level: 'segment',
+      width: 1440,
+      height: 1080,
+      qualityFrom: 'play',
+    });
+
+    // 相同宽高再次写入不更换对象引用（避免无意义状态更新与落库）
+    store().recordLivePlaybackQuality(chUrl, 1440, 1080);
+    expect(store().liveProbeResults[chUrl]).toBe(first);
+
+    // 切换清晰度后更新为新分辨率
+    store().recordLivePlaybackQuality(chUrl, 1280, 720);
+    expect(store().liveProbeResults[chUrl]).toMatchObject({ width: 1280, height: 720, qualityFrom: 'play' });
+
+    // 非法高度忽略
+    store().recordLivePlaybackQuality('https://live.example.com/bad', 0, 0);
+    expect(store().liveProbeResults['https://live.example.com/bad']).toBeUndefined();
+  });
+
+  it('setLiveProbeResults 在后续测活缺少 height 时保留已有的播放实测分辨率', () => {
+    store().recordLivePlaybackQuality(chUrl, 1440, 1080);
+    store().setLiveProbeResults({
+      [chUrl]: { ok: true, level: 'segment', ms: 120, kbps: 4500, timestamp: Date.now() },
+    });
+    expect(store().liveProbeResults[chUrl]).toMatchObject({
+      ok: true,
+      ms: 120,
+      kbps: 4500,
+      width: 1440,
+      height: 1080,
+      qualityFrom: 'play',
+    });
+  });
+});

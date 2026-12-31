@@ -21,6 +21,8 @@ import { LiveEpgPanel } from '@/components/live-epg-panel';
 import { Spinner } from '@/components/states';
 import { useAuth } from '@/components/auth';
 import { allLiveSources, useAppStore } from '@/lib/store';
+import { qualityLabel } from '@/lib/quality';
+import type { LiveMediaInfo } from '@/components/live-player';
 import { cn } from '@/lib/utils';
 import { SmartImage } from '@/components/smart-image';
 
@@ -54,6 +56,7 @@ function LiveContent() {
   // 移动端频道抽屉开合
   const [listOpen, setListOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
+  const [mediaInfo, setMediaInfo] = useState<LiveMediaInfo | null>(null);
   /** 侧栏上报的筛选排序结果（键盘换台沿此列表顺序）；ref 存储，不触发重渲染 */
   const filteredRef = useRef<LiveChannelItem[]>([]);
   /** 当前频道镜像：selectChannel 内读取最近一次播放的频道，用于记录"上一个频道" */
@@ -108,6 +111,8 @@ function LiveContent() {
 
   // 当前频道：优先取列表内完整对象（含台标），否则由 URL 参数重建
   const currentUrl = searchParams.get('url') || '';
+  // 仅订阅当前频道的测活/画质记录，避免批量测活时整页重渲染
+  const currentProbe = useAppStore((s) => (currentUrl ? s.liveProbeResults[currentUrl] : undefined));
   const currentChannel = useMemo(() => {
     const found = channels.find((c) => c.url === currentUrl);
     if (found) return found;
@@ -128,8 +133,18 @@ function LiveContent() {
     setLogoFailed(false);
   }, [currentChannel?.url]);
   useEffect(() => {
+    setMediaInfo(null);
+  }, [currentUrl]);
+  useEffect(() => {
     currentChannelRef.current = currentChannel;
   }, [currentChannel]);
+
+  const handleMediaInfo = useCallback((info: LiveMediaInfo | null) => {
+    setMediaInfo(info);
+    if (info && info.height > 0 && currentChannelRef.current?.url) {
+      useAppStore.getState().recordLivePlaybackQuality(currentChannelRef.current.url, info.width, info.height);
+    }
+  }, []);
 
   const selectChannel = useCallback(
     (c: LiveChannelItem) => {
@@ -230,6 +245,27 @@ function LiveContent() {
 
   const logo = currentChannel?.logo;
   const isFavorite = currentChannel ? liveFavorites.includes(currentChannel.url) : false;
+  const displayHeight = mediaInfo?.height ?? (currentProbe?.ok ? currentProbe.height : undefined);
+  const displayWidth = mediaInfo?.width ?? (currentProbe?.ok ? currentProbe.width : undefined);
+  const tierHeight = displayWidth && displayHeight ? Math.min(displayWidth, displayHeight) : displayHeight;
+  const qualityText = qualityLabel(tierHeight);
+  const displayCodec = mediaInfo?.codec || (currentProbe?.ok ? currentProbe.codec : undefined);
+  const isHevc = Boolean(displayCodec && /hvc1|hev1|hevc/i.test(displayCodec));
+  const bitrateText = mediaInfo?.bitrate
+    ? mediaInfo.bitrate >= 1_000_000
+      ? `${(mediaInfo.bitrate / 1_000_000).toFixed(1)} Mbps`
+      : `${Math.round(mediaInfo.bitrate / 1000)} kbps`
+    : currentProbe?.ok && currentProbe.kbps
+      ? currentProbe.kbps >= 1000
+        ? `${(currentProbe.kbps / 1000).toFixed(1)} Mbps`
+        : `${currentProbe.kbps} kbps`
+      : '';
+  const specParts = [
+    displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : '',
+    mediaInfo?.fps ? `${Math.round(mediaInfo.fps)}fps` : '',
+    bitrateText,
+  ].filter(Boolean);
+  const qualityTitle = `${mediaInfo?.height || currentProbe?.qualityFrom === 'play' ? '实测画质' : '探测画质'}：${[qualityText, ...specParts].filter(Boolean).join(' · ')}`;
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -248,6 +284,7 @@ function LiveContent() {
                   onPrevChannel={goPrevChannel}
                   onNextChannel={goNextChannel}
                   volumeBoost={volumeBoost}
+                  onMediaInfo={handleMediaInfo}
                 />
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-black">
@@ -286,6 +323,30 @@ function LiveContent() {
                   <div className="flex items-center gap-2">
                     <span className="live-dot shrink-0" />
                     <h1 className="text-sm font-semibold text-content truncate">{currentChannel.name}</h1>
+                    {qualityText && (
+                      <span
+                        data-live-quality-badge
+                        className={cn(
+                          'tag shrink-0 tabular-nums font-medium',
+                          (tierHeight ?? 0) >= 1080
+                            ? 'bg-accent/15 text-accent'
+                            : (tierHeight ?? 0) >= 480
+                              ? 'bg-chip text-muted'
+                              : 'bg-chip text-faint'
+                        )}
+                        title={qualityTitle}
+                      >
+                        {qualityText}
+                      </span>
+                    )}
+                    {isHevc && (
+                      <span
+                        className="tag shrink-0 bg-warning/15 text-warning font-medium"
+                        title="H.265 编码：Chromium 内核通常无法解码，建议用 Edge/Safari"
+                      >
+                        H.265
+                      </span>
+                    )}
                     {currentChannel.group && (
                       <span className="tag bg-chip text-faint shrink-0 hidden sm:inline-flex">
                         {currentChannel.group}
@@ -293,9 +354,19 @@ function LiveContent() {
                     )}
                   </div>
                   {/* 手机上不展示完整流地址：占宽且无信息价值，横屏/桌面再显示 */}
-                  <p className="text-xs text-faint truncate mt-0.5 hidden sm:block">{currentChannel.url}</p>
-                  {currentChannel.group && (
-                    <p className="text-xs text-faint truncate mt-0.5 sm:hidden">{currentChannel.group}</p>
+                  <div className="hidden sm:flex items-center gap-2 text-xs text-faint mt-0.5 min-w-0">
+                    {specParts.length > 0 && (
+                      <>
+                        <span className="text-muted tabular-nums shrink-0">{specParts.join(' · ')}</span>
+                        <span className="shrink-0">·</span>
+                      </>
+                    )}
+                    <p className="truncate min-w-0">{currentChannel.url}</p>
+                  </div>
+                  {(currentChannel.group || specParts.length > 0) && (
+                    <p className="text-xs text-faint truncate mt-0.5 sm:hidden tabular-nums">
+                      {[currentChannel.group, specParts.join(' · ')].filter(Boolean).join(' · ')}
+                    </p>
                   )}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">

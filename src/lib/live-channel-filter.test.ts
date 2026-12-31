@@ -176,4 +176,33 @@ describe('sortChannels', () => {
     ]);
     expect(sortChannels(list, 'recent', { recentOrder }).map((c) => c.url)).toEqual(['u3', 'u1', 'u2']);
   });
+
+  it('quality 按有效短边分辨率降序排列，其次按可用性与延迟', () => {
+    const qList = [
+      channel({ name: 'unprobed', url: 'u0' }),
+      channel({ name: 'dead', url: 'u1' }),
+      channel({ name: 'ok-unknown', url: 'u2' }),
+      channel({ name: '540p', url: 'u3' }),
+      channel({ name: '720p', url: 'u4' }),
+      channel({ name: '1080p', url: 'u5' }),
+      channel({ name: '4k', url: 'u6' }),
+    ];
+    const map: Record<string, ProbeLike> = {
+      u1: { ok: false, width: 1920, height: 1080 },
+      u2: { ok: true, level: 'segment' },
+      u3: { ok: true, level: 'segment', width: 960, height: 540 },
+      u4: { ok: true, level: 'segment', width: 1280, height: 720 },
+      u5: { ok: true, level: 'segment', width: 1440, height: 1080 },
+      u6: { ok: true, level: 'segment', width: 3840, height: 2160 },
+    };
+    expect(sortChannels(qList, 'quality', { probeOf: (u) => map[u] }).map((c) => c.url)).toEqual([
+      'u6',
+      'u5',
+      'u4',
+      'u3',
+      'u2',
+      'u1',
+      'u0',
+    ]);
+  });
 });

@@ -326,6 +326,12 @@ export const api = {
 
     await consumeNdjson<LiveProbeResult>(res, onResult);
   },
+
+  /** 获取投屏专用短时流代理令牌（4 小时有效） */
+  castToken: () =>
+    request<{ token: string; expiresAt: number }>('/api/cast/token', {
+      method: 'POST',
+    }),
 };
 
 export interface SearchFailure {

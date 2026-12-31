@@ -19,6 +19,9 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
 import { SkipMarkPanel } from '@/components/skip-mark-panel';
+import { TvCastBar, TvCastModal } from '@/components/tv-cast-modal';
+import { useTvCast } from '@/components/use-tv-cast';
+import { type CastMediaTarget } from '@/lib/tv-cast';
 import {
   endingTailSeconds,
   OPENING_SKIP_PRESETS,
@@ -77,8 +80,13 @@ function WatchContent() {
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
+  const [castOpen, setCastOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
   const playerApiRef = useRef<PlayerSkipApi | null>(null);
+  const tvCast = useTvCast({
+    enabled: verified,
+    onCastStarted: () => playerApiRef.current?.pause(),
+  });
   // 播放框：小屏「跳过标记」抽屉要按它的底边算剩余高度，避免压住画面
   const playerFrameRef = useRef<HTMLDivElement | null>(null);
   const [sheetMaxHeight, setSheetMaxHeight] = useState<number | undefined>(undefined);
@@ -146,6 +154,25 @@ function WatchContent() {
     setEpisodeDuration(undefined);
   }, [currentUrl]);
   const displayDuration = formatDuration(episodeDuration ?? detailQuery.data?.videoInfo?.duration);
+
+  const castTarget = useMemo<CastMediaTarget | null>(() => {
+    if (!currentUrl) return null;
+    return {
+      url: currentUrl,
+      title: videoTitle,
+      subtitle: episodes.length > 1 ? `第 ${currentIndex + 1}/${episodes.length} 集` : source?.name,
+      poster: detailQuery.data?.videoInfo?.cover,
+      isLive: false,
+    };
+  }, [currentUrl, videoTitle, episodes.length, currentIndex, source?.name, detailQuery.data]);
+
+  // 已连接电视时切集自动同步到电视
+  useEffect(() => {
+    if (!tvCast.connected || !castTarget) return;
+    if (castTarget.url === tvCast.castingUrl) return;
+    void tvCast.loadOnConnectedTv(castTarget, 'direct');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [castTarget?.url, tvCast.connected]);
 
   // 跳过片段按剧名记忆：换集不变，换源到同名资源也能命中。
   // 标题缺失（直连链接）时退回 source:vodId，至少保证本源本片可用。
@@ -337,6 +364,22 @@ function WatchContent() {
             </p>
           </div>
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {currentUrl && (
+              <button
+                type="button"
+                className={cn(
+                  'btn-ghost btn-sm',
+                  tvCast.connected && 'text-accent bg-accent/10'
+                )}
+                aria-label="投屏到电视"
+                title={tvCast.connected ? `正在投屏至 ${tvCast.deviceName || '电视'}` : '投屏到电视'}
+                onClick={() => setCastOpen(true)}
+              >
+                <Icon name="cast" className="w-4 h-4 sm:hidden" />
+                <span className="hidden sm:inline">{tvCast.connected ? '投屏中' : '投屏'}</span>
+                <span className="sr-only sm:hidden">投屏到电视</span>
+              </button>
+            )}
             <button
               className="btn-ghost btn-sm"
               onClick={() => {
@@ -393,6 +436,7 @@ function WatchContent() {
                   hasNextEpisode={episodes.length > 0 && currentIndex < episodes.length - 1}
                   onPrevEpisode={() => goEpisode(currentIndex - 1)}
                   onNextEpisode={() => goEpisode(currentIndex + 1)}
+                  onCast={() => setCastOpen(true)}
                   onQuality={(height) => {
                     // 播放实测是最权威的画质来源，回写后搜索列表里该「源 + 影片」直接显示
                     if (!sourceKey || !vodId) return;
@@ -420,6 +464,7 @@ function WatchContent() {
                 </div>
               )}
             </div>
+            <TvCastBar cast={tvCast} isLive={false} onOpenModal={() => setCastOpen(true)} />
 
             {/* 操作栏 */}
             <div className="flex flex-wrap items-center gap-2 mt-3">
@@ -557,6 +602,17 @@ function WatchContent() {
           currentVodId={vodId}
           currentIndex={currentIndex}
           onClose={() => setSwitchOpen(false)}
+        />
+      )}
+
+      {castOpen && castTarget && (
+        <TvCastModal
+          open={castOpen}
+          onClose={() => setCastOpen(false)}
+          target={castTarget}
+          cast={tvCast}
+          getVideoElement={() => playerApiRef.current?.getVideoElement() ?? null}
+          getStartTime={() => playerApiRef.current?.getCurrentTime() ?? 0}
         />
       )}
     </div>

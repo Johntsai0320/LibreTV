@@ -61,6 +61,11 @@ export interface LiveMediaInfo {
   fps?: number;
 }
 
+export interface LivePlayerHandle {
+  pause(): void;
+  getVideoElement(): HTMLVideoElement | null;
+}
+
 interface LivePlayerProps {
   /** 上游直播流地址（直连优先，失败自动走代理；带 Referer/UA 直接走代理） */
   url: string;
@@ -74,6 +79,10 @@ interface LivePlayerProps {
   volumeBoost: boolean;
   /** 实时播放媒体信息回调（分辨率 / 码率 / 编码 / 帧率） */
   onMediaInfo?: (info: LiveMediaInfo | null) => void;
+  /** 控制条投屏按钮回调（通过 ref 持有，不触发播放器重建） */
+  onCast?: () => void;
+  /** 播放器句柄（用于投屏起播后暂停本地播放、唤起 AirPlay / 原生投屏） */
+  onPlayerHandle?: (handle: LivePlayerHandle | null) => void;
 }
 
 export function LivePlayer({
@@ -85,6 +94,8 @@ export function LivePlayer({
   onNextChannel,
   volumeBoost,
   onMediaInfo,
+  onCast,
+  onPlayerHandle,
 }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -110,9 +121,13 @@ export function LivePlayer({
   // 创建实例的 effect 不依赖 volumeBoost（换台才重建），起播回调靠这个 ref 读最新设置
   const volumeBoostSettingRef = useRef(volumeBoost);
   volumeBoostSettingRef.current = volumeBoost;
-  // 同理，onMediaInfo 通过 ref 持有，避免回调引用变化重建 Artplayer 实例
+  // 同理，回调通过 ref 持有，避免引用变化重建 Artplayer 实例
   const onMediaInfoRef = useRef(onMediaInfo);
   onMediaInfoRef.current = onMediaInfo;
+  const onCastRef = useRef(onCast);
+  onCastRef.current = onCast;
+  const onPlayerHandleRef = useRef(onPlayerHandle);
+  onPlayerHandleRef.current = onPlayerHandle;
 
   const ytTarget = url ? parseYouTubeLiveTarget(url) : null;
   const dashUnsupported = url ? isDashUrl(url) : false;
@@ -439,6 +454,22 @@ export function LivePlayer({
         click: () => onNextChannel(),
       });
     }
+    if (onCastRef.current) {
+      controls.push({
+        name: 'cast',
+        position: 'right',
+        index: 15,
+        html: channelBtnSvg('M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 20h.01'),
+        tooltip: '投屏到电视',
+        click: () => {
+          try {
+            if (artRef.current?.fullscreen) artRef.current.fullscreen = false;
+            if (artRef.current?.fullscreenWeb) artRef.current.fullscreenWeb = false;
+          } catch { /* 忽略 */ }
+          onCastRef.current?.();
+        },
+      });
+    }
     // 触屏没有 hover，原生 3 秒自动隐藏会让直播控制栏（上一台/下一台）点不到
     // （issue #937）：触屏常驻、由点按视频 toggle 收起；桌面行为不变
     const touchPointer = prefersTouchPointer();
@@ -497,6 +528,13 @@ export function LivePlayer({
       },
     });
     artRef.current = art;
+    art.video?.setAttribute('x-webkit-airplay', 'allow');
+    onPlayerHandleRef.current?.({
+      pause: () => {
+        try { art.pause(); } catch { /* 忽略 */ }
+      },
+      getVideoElement: () => (art.video as HTMLVideoElement | undefined) ?? null,
+    });
     const syncResolution = () => {
       const video = art.video as HTMLVideoElement | undefined;
       const width = video?.videoWidth || 0;
@@ -567,6 +605,7 @@ export function LivePlayer({
       disposed = true;
       onResolutionSync = null;
       onMediaInfoRef.current?.(null);
+      onPlayerHandleRef.current?.(null);
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       cleanupEngines();

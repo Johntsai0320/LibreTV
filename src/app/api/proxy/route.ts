@@ -13,3 +13,15 @@ export async function GET(req: Request) {
   if (!targetUrl) return new NextResponse('缺少 url 参数', { status: 400 });
   return handleProxyRequest(req, targetUrl);
 }
+
+export function OPTIONS() {
+  return new NextResponse(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range',
+      'Access-Control-Max-Age': '86400',
+    },
+  });
+}

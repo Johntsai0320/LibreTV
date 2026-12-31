@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SESSION_COOKIE, signSession } from './auth';
+import { SESSION_COOKIE, signCastToken, signSession } from './auth';
 import { fetchWithSafeRedirects } from './fetch-utils';
 import { MAX_M3U8_BYTES, handleLiveStreamRequest, handleProxyRequest } from './proxy-handlers';
 
@@ -189,5 +189,68 @@ describe('proxy-handlers 安全加固', () => {
         '&ref=' +
         encodeURIComponent('https://mov3.co/')
     );
+  });
+
+  it('有效投屏令牌 ?ct= 免 cookie 放行，并透传 CORS 头与延续 &ct=', async () => {
+    const { token } = signCastToken();
+    state.finalUrl = 'https://cdn.example.com/live/index.m3u8';
+    state.responseFactory = () =>
+      new Response('#EXTM3U\n#EXTINF:5.0,\nseg0.ts\n', {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+
+    const liveRes = await handleLiveStreamRequest(
+      new Request(`https://local.test/api/live/stream?url=${encodeURIComponent(state.finalUrl)}&ct=${encodeURIComponent(token)}`),
+      state.finalUrl
+    );
+    expect(liveRes.status).toBe(200);
+    expect(liveRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(liveRes.headers.get('access-control-expose-headers')).toContain('Content-Range');
+    const liveBody = await liveRes.text();
+    expect(liveBody).toContain(`&ct=${encodeURIComponent(token)}`);
+
+    const vodRes = await handleProxyRequest(
+      new Request(`https://local.test/api/proxy?url=${encodeURIComponent(state.finalUrl)}&ct=${encodeURIComponent(token)}`),
+      state.finalUrl
+    );
+    expect(vodRes.status).toBe(200);
+    expect(vodRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await vodRes.text()).toContain(`&ct=${encodeURIComponent(token)}`);
+  });
+
+  it('无效投屏令牌或拿会话 token 冒充 ?ct= 一律返回 401', async () => {
+    const sessionToken = signSession().token;
+    const url = 'https://cdn.example.com/live/index.m3u8';
+
+    const badLive = await handleLiveStreamRequest(
+      new Request(`https://local.test/api/live/stream?url=${encodeURIComponent(url)}&ct=bad.sig`),
+      url
+    );
+    expect(badLive.status).toBe(401);
+
+    const forgedVod = await handleProxyRequest(
+      new Request(`https://local.test/api/proxy?url=${encodeURIComponent(url)}&ct=${encodeURIComponent(sessionToken)}`),
+      url
+    );
+    expect(forgedVod.status).toBe(401);
+  });
+
+  it('带投屏令牌的非 m3u8 代理响应禁用公共缓存', async () => {
+    const { token } = signCastToken();
+    const url = 'https://cdn.example.com/vod/seg0.ts';
+    state.responseFactory = () =>
+      new Response('video-bytes', {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t' },
+      });
+
+    const res = await handleProxyRequest(
+      new Request(`https://local.test/api/proxy?url=${encodeURIComponent(url)}&ct=${encodeURIComponent(token)}`),
+      url
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
   });
 });

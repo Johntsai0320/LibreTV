@@ -54,6 +54,8 @@ export interface PlayerSkipApi {
   pause(): void;
   /** 当前是否处于暂停状态 */
   isPaused(): boolean;
+  /** 获取底层 <video> 元素（用于 AirPlay / 原生 Remote Playback API） */
+  getVideoElement(): HTMLVideoElement | null;
 }
 
 interface PlayerShellProps {
@@ -116,6 +118,8 @@ interface PlayerShellProps {
   onNextEpisode?: () => void;
   hasPrevEpisode?: boolean;
   hasNextEpisode?: boolean;
+  /** 控制条上的投屏按钮回调（传入时才渲染控制栏入口） */
+  onCast?: () => void;
 }
 
 export function PlayerShell({
@@ -146,6 +150,7 @@ export function PlayerShell({
   onNextEpisode,
   hasPrevEpisode,
   hasNextEpisode,
+  onCast,
 }: PlayerShellProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -164,14 +169,14 @@ export function PlayerShell({
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onDuration, onRequestSwitchSource,
-    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
+    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode, onCast,
   });
   propsRef.current = {
     url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, autoSkipOpeningSeconds, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onDuration, onRequestSwitchSource,
-    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
+    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode, onCast,
   };
 
   /** 上报实测画质：多次上报取大值由调用方决定，这里只管把拿到的高度传出去 */
@@ -595,6 +600,24 @@ export function PlayerShell({
             if (propsRef.current.hasNextEpisode) propsRef.current.onNextEpisode?.();
           },
         },
+        ...(propsRef.current.onCast
+          ? [
+              {
+                name: 'cast',
+                index: 15,
+                position: 'right',
+                html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:19px;height:19px"><path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 20h.01"/></svg>',
+                tooltip: '投屏到电视',
+                click: () => {
+                  try {
+                    if (artRef.current?.fullscreen) artRef.current.fullscreen = false;
+                    if (artRef.current?.fullscreenWeb) artRef.current.fullscreenWeb = false;
+                  } catch { /* 忽略 */ }
+                  propsRef.current.onCast?.();
+                },
+              },
+            ]
+          : []),
       ],
       customType: {
         m3u8: (video: HTMLVideoElement, mediaUrl: string) => {
@@ -603,6 +626,7 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+    art.video?.setAttribute('x-webkit-airplay', 'allow');
 
     // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。
     // 默认关闭（设置项 volumeBoost）：不接入时完全不碰音频链路。
@@ -678,6 +702,7 @@ export function PlayerShell({
         }
       },
       isPaused: () => artRef.current?.video?.paused ?? true,
+      getVideoElement: () => (artRef.current?.video as HTMLVideoElement | undefined) ?? null,
     });
 
     /**

@@ -1,10 +1,23 @@
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
+import { isPasswordConfigured, verifyCastToken } from '@/lib/auth';
 import { checkLiveUrlAllowed, isBlockedByDNS, isValidProxyUrl } from '@/lib/ssrf';
 import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
-import { rewriteM3u8, LIVE_STREAM_BASE } from '@/lib/m3u8';
+import { rewriteM3u8, LIVE_STREAM_BASE, PROXY_BASE } from '@/lib/m3u8';
 import { resolveLiveReferer } from '@/lib/live-headers';
 import { PayloadTooLargeError, readTextWithLimit } from '@/lib/response-limit';
+
+const CORS_EXPOSE_HEADERS = 'Content-Length, Content-Range, Accept-Ranges';
+
+/** 读取并校验投屏短时流令牌（?ct=），仅在服务器配置 PASSWORD 且签名未过期时放行 */
+function validCastToken(req: Request): string | undefined {
+  if (!isPasswordConfigured()) return undefined;
+  try {
+    const ct = new URL(req.url).searchParams.get('ct');
+    if (ct && verifyCastToken(ct)) return ct;
+  } catch { /* 忽略非法 URL */ }
+  return undefined;
+}
 
 /**
  * 代理目标地址的两种传入形式：
@@ -67,13 +80,14 @@ export function decodePathTarget(encodedUrl: string): string {
 
 /**
  * 通用流式代理（点播 / 图片）：
- * - 已登录会话（httpOnly cookie）→ m3u8 重写后的分片同源请求自动携带，不再有旧版丢鉴权参数的问题；
+ * - 已登录会话（httpOnly cookie）或有效投屏令牌（?ct=）→ m3u8 重写后的分片同源请求自动延续鉴权；
  * - 未登录仅放行图片目标（豆瓣封面等），且同样受 SSRF 防护约束；
  * - m3u8 文本重写为代理地址，分片/key/map 全部经本站转发，规避上游 CORS。
  */
 export async function handleProxyRequest(req: Request, targetUrl: string): Promise<Response> {
   const guarded = guardRequest(req);
-  if (guarded && !looksLikeImageUrl(targetUrl)) return guarded;
+  const castToken = validCastToken(req);
+  if (guarded && !looksLikeImageUrl(targetUrl) && !castToken) return guarded;
 
   if (!isValidProxyUrl(targetUrl)) {
     return new NextResponse('无效的 URL', { status: 400 });
@@ -131,12 +145,14 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
         status: err instanceof PayloadTooLargeError ? 413 : 502,
       });
     }
-    return new NextResponse(rewriteM3u8(text, finalUrl), {
+    const ctSuffix = castToken ? `&ct=${encodeURIComponent(castToken)}` : '';
+    return new NextResponse(rewriteM3u8(text, finalUrl, 0, PROXY_BASE, ctSuffix), {
       status: response.status,
       headers: {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': CORS_EXPOSE_HEADERS,
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': 'sandbox',
       },
@@ -150,12 +166,17 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
     if (v) outHeaders.set(name, v);
   }
   // fetch 会自动解压，转发时必须去掉长度相关头避免浏览器二次解压
-  // 图片基本不变：长缓存交给浏览器与边缘 CDN（分片 / key 仍保守 1 小时）
+  // 含投屏令牌的响应绝不进入公共缓存；其余图片长缓存，分片 / key 仍保守 1 小时
   outHeaders.set(
     'Cache-Control',
-    contentType.startsWith('image/') ? 'public, max-age=2592000' : 'public, max-age=3600'
+    castToken
+      ? 'private, no-store'
+      : contentType.startsWith('image/')
+        ? 'public, max-age=2592000'
+        : 'public, max-age=3600'
   );
   outHeaders.set('Access-Control-Allow-Origin', '*');
+  outHeaders.set('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
   // 防止上游返回 text/html 或 image/svg+xml 时在同源下直接打开触发脚本执行（Same-Origin XSS）
   outHeaders.set('X-Content-Type-Options', 'nosniff');
   outHeaders.set('Content-Security-Policy', 'sandbox');
@@ -201,7 +222,8 @@ function sanitizeHeaderUa(raw: string | null): string | undefined {
 
 export async function handleLiveStreamRequest(req: Request, targetUrl: string): Promise<Response> {
   const guarded = guardRequest(req);
-  if (guarded) return guarded;
+  const castToken = validCastToken(req);
+  if (guarded && !castToken) return guarded;
 
   const verdict = await checkLiveUrlAllowed(targetUrl);
   if (!verdict.ok) return jsonError(verdict.reason, 403);
@@ -266,7 +288,7 @@ export async function handleLiveStreamRequest(req: Request, targetUrl: string): 
     /format=m3u8/i.test(targetUrl) ||
     /format=m3u8/i.test(finalUrl);
 
-  // HLS manifest：重写变体/分片地址指向本路由，保证后续请求同源同鉴权并延续 ref/ua。
+  // HLS manifest：重写变体/分片地址指向本路由，保证后续请求同源同鉴权并延续 ref/ua/ct。
   // 关键：以重定向后的最终 URL 为 base 解析相对地址（gslb 调度源 302 后路径会变）
   if (isM3u8) {
     let text: string;
@@ -280,24 +302,29 @@ export async function handleLiveStreamRequest(req: Request, targetUrl: string): 
     }
     const headerSuffix =
       (refHeader ? `&ref=${encodeURIComponent(refHeader)}` : '') +
-      (uaHeader ? `&ua=${encodeURIComponent(uaHeader)}` : '');
+      (uaHeader ? `&ua=${encodeURIComponent(uaHeader)}` : '') +
+      (castToken ? `&ct=${encodeURIComponent(castToken)}` : '');
     return new NextResponse(rewriteM3u8(text, finalUrl, 0, LIVE_STREAM_BASE, headerSuffix), {
       status: response.status,
       headers: {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': CORS_EXPOSE_HEADERS,
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': 'sandbox',
       },
     });
   }
 
-  // FLV / TS 等流媒体：纯流式透传（禁止缓冲与缓存）
+  // FLV / TS 等流媒体：纯流式透传（禁止缓冲与缓存；附 CORS 头供 Chromecast 接收端读取）
   const outHeaders = new Headers();
   const ct = contentType || 'video/mp2t';
   outHeaders.set('Content-Type', ct);
   outHeaders.set('Cache-Control', 'no-store, no-transform');
   outHeaders.set('X-Accel-Buffering', 'no');
+  outHeaders.set('Access-Control-Allow-Origin', '*');
+  outHeaders.set('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
   outHeaders.set('X-Content-Type-Options', 'nosniff');
   outHeaders.set('Content-Security-Policy', 'sandbox');
 

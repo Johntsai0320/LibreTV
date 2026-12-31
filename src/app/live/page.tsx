@@ -2,9 +2,15 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useQueries } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { copyToClipboard } from '@/lib/clipboard';
+import { loadLivePlaylists, saveLivePlaylist, type LivePlaylistCacheEntry } from '@/lib/db';
+import {
+  aggregateLivePlaylists,
+  createConcurrencyLimiter,
+  PLAYLIST_FETCH_CONCURRENCY,
+} from '@/lib/live-playlist-loader';
 import { Header } from '@/components/header';
 // 播放器（artplayer + hls.js）按需加载：拆出独立 chunk，不占首屏 First Load JS
 import dynamic from 'next/dynamic';
@@ -57,6 +63,9 @@ function LiveContent() {
   const [listOpen, setListOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<LiveMediaInfo | null>(null);
+  const [idbCache, setIdbCache] = useState<Record<string, LivePlaylistCacheEntry>>({});
+  const [checkedUrls, setCheckedUrls] = useState<ReadonlySet<string>>(() => new Set());
+  const requestedIdbRef = useRef(new Set<string>());
   /** 侧栏上报的筛选排序结果（键盘换台沿此列表顺序）；ref 存储，不触发重渲染 */
   const filteredRef = useRef<LiveChannelItem[]>([]);
   /** 当前频道镜像：selectChannel 内读取最近一次播放的频道，用于记录"上一个频道" */
@@ -70,44 +79,74 @@ function LiveContent() {
     return allLiveSources({ liveEnvSources, liveSubscriptions }).filter((s) => selected.has(s.url));
   }, [liveSelectedUrls, liveEnvSources, liveSubscriptions]);
 
-  // 聚合全部直播源的 M3U 解析结果（单源失败不影响整体）
-  const playlistsQuery = useQuery({
-    queryKey: ['livePlaylists', sources.map((s) => s.url).join('|')],
-    queryFn: async () => {
-      const results = await Promise.allSettled(sources.map((s) => api.livePlaylist(s.url)));
-      return sources.map((source, i) => ({ source, result: results[i] }));
-    },
-    enabled: verified && sources.length > 0,
-    staleTime: 10 * 60_000,
+  const sourceUrls = useMemo(() => sources.map((s) => s.url), [sources]);
+
+  // IndexedDB 本地缓存预读：挂载即与 /api/status 并行启动，跨刷新秒开频道列表
+  useEffect(() => {
+    const requested = requestedIdbRef.current;
+    const unchecked = sourceUrls.filter((u) => !requested.has(u));
+    if (unchecked.length === 0) return;
+    for (const u of unchecked) requested.add(u);
+    let cancelled = false;
+    let settled = false;
+    void loadLivePlaylists(unchecked).then((entries) => {
+      settled = true;
+      if (cancelled) return;
+      if (Object.keys(entries).length > 0) {
+        setIdbCache((prev) => ({ ...prev, ...entries }));
+      }
+      setCheckedUrls((prev) => {
+        const next = new Set(prev);
+        for (const u of unchecked) next.add(u);
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (!settled) {
+        for (const u of unchecked) requested.delete(u);
+      }
+    };
+  }, [sourceUrls]);
+
+  // 仅在鉴权通过且完成 IDB 预读后才创建对应 query，保证 initialData 生效且新增源不闪动既有列表
+  const readySources = useMemo(
+    () => (verified ? sources.filter((s) => checkedUrls.has(s.url)) : []),
+    [verified, sources, checkedUrls]
+  );
+  const playlistLimiter = useMemo(() => createConcurrencyLimiter(PLAYLIST_FETCH_CONCURRENCY), []);
+
+  // 按源独立并发拉取（上限 6），先到的订阅先渲染，不再被最慢源整体阻塞
+  const playlistQueries = useQueries({
+    queries: readySources.map((source) => {
+      const cached = idbCache[source.url];
+      return {
+        queryKey: ['livePlaylist', source.url] as const,
+        queryFn: async ({ signal }: { signal: AbortSignal }) => {
+          const playlist = await playlistLimiter.run(
+            () => api.livePlaylist(source.url, false, signal),
+            signal
+          );
+          void saveLivePlaylist(source.url, playlist);
+          return playlist;
+        },
+        staleTime: 10 * 60_000,
+        retry: 0,
+        ...(cached
+          ? { initialData: cached.playlist, initialDataUpdatedAt: cached.updatedAt }
+          : {}),
+      };
+    }),
   });
 
-  const { channels, groups, failedCount } = useMemo(() => {
-    const list: LiveChannelItem[] = [];
-    const seen = new Map<string, number>();
-    let failed = 0;
-    for (const { source, result } of playlistsQuery.data ?? []) {
-      if (result.status !== 'fulfilled') {
-        failed++;
-        continue;
-      }
-      for (const c of result.value.channels) {
-        const existingIdx = seen.get(c.url);
-        if (existingIdx !== undefined) {
-          // 若同 URL 在後續播放清單才帶有防盜鏈 Referer/UA，補齊以免錯失請求頭
-          const existing = list[existingIdx];
-          if (!existing.referrer && c.referrer) existing.referrer = c.referrer;
-          if (!existing.userAgent && c.userAgent) existing.userAgent = c.userAgent;
-          continue;
-        }
-        seen.set(c.url, list.length);
-        list.push({ ...c, epg: source.epg, sourceUrl: source.url });
-      }
-    }
-    const groups = [...new Set(list.map((c) => c.group).filter((g): g is string => Boolean(g)))].sort(
-      (a, b) => a.localeCompare(b, 'zh')
-    );
-    return { channels: list, groups, failedCount: failed };
-  }, [playlistsQuery.data]);
+  const { channels, groups, loadedCount, pendingCount, failedCount } = useMemo(
+    () => aggregateLivePlaylists(readySources, playlistQueries),
+    [readySources, playlistQueries]
+  );
+  const uncheckedCount = Math.max(0, sources.length - readySources.length);
+  const remainingCount = pendingCount + uncheckedCount;
+  const isInitialLoading = sources.length > 0 && channels.length === 0 && remainingCount > 0;
+  const isLoadingMore = channels.length > 0 && remainingCount > 0;
 
   // 当前频道：优先取列表内完整对象（含台标），否则由 URL 参数重建
   const currentUrl = searchParams.get('url') || '';
@@ -294,7 +333,7 @@ function LiveContent() {
                       ? liveEnvSources.length + liveSubscriptions.length > 0
                         ? '所有直播源均已停用，请在设置中勾选启用'
                         : '请先在设置中添加直播源（M3U 订阅）'
-                      : playlistsQuery.isLoading
+                      : isInitialLoading
                         ? '频道列表加载中...'
                         : '从右侧选择一个频道开始观看'}
                   </p>
@@ -513,7 +552,7 @@ function LiveContent() {
               </button>
             </div>
             <div className="flex-1 min-h-0 flex flex-col">
-              {playlistsQuery.isLoading && channels.length === 0 ? (
+              {isInitialLoading ? (
                 <div className="flex-1 flex items-center justify-center">
                   <Spinner size="lg" />
                 </div>
@@ -526,13 +565,15 @@ function LiveContent() {
                   onFilteredChange={handleFilteredChange}
                 />
               )}
-              {(failedCount > 0 || sources.length === 0) && (
+              {(isLoadingMore || failedCount > 0 || sources.length === 0) && (
                 <p className="text-[10px] text-faint px-3 py-1.5 border-t border-line shrink-0">
                   {sources.length === 0
                     ? liveEnvSources.length + liveSubscriptions.length > 0
                       ? '所有直播源均已停用，请在设置中勾选启用'
                       : '暂无直播源，请在设置 → 直播源中添加'
-                    : `${failedCount > 0 ? `${failedCount} 个订阅拉取失败 · ` : ''}共 ${sources.length} 个已启用源`}
+                    : isLoadingMore
+                      ? `正在加载订阅 ${loadedCount}/${sources.length}…${failedCount > 0 ? `（${failedCount} 个失败）` : ''}`
+                      : `${failedCount} 个订阅拉取失败 · 共 ${sources.length} 个已启用源`}
                 </p>
               )}
             </div>

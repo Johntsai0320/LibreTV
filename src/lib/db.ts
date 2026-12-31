@@ -1,5 +1,5 @@
 import Dexie, { type EntityTable } from 'dexie';
-import type { SourceConfig } from './types';
+import type { LivePlaylistResponse, SourceConfig } from './types';
 // 仅类型引入：store.ts 运行时会引用本模块，反向只取类型不会形成运行时循环
 import type { LiveProbeEntry } from './store';
 import { PERSIST_KEY, flushPendingPersist } from './persist-storage';
@@ -92,6 +92,12 @@ export interface FavoriteEntry {
   timestamp: number;
 }
 
+export interface LivePlaylistCacheEntry {
+  url: string;
+  playlist: LivePlaylistResponse;
+  updatedAt: number;
+}
+
 export const db = new Dexie('libretv') as Dexie & {
   history: EntityTable<HistoryEntry, 'id'>;
   progress: EntityTable<ProgressEntry, 'key'>;
@@ -100,6 +106,7 @@ export const db = new Dexie('libretv') as Dexie & {
   segmentMeta: EntityTable<SegmentMetaEntry, 'key'>;
   downloads: EntityTable<DownloadTaskEntry, 'id'>;
   favorites: EntityTable<FavoriteEntry, 'id'>;
+  livePlaylists: EntityTable<LivePlaylistCacheEntry, 'url'>;
 };
 
 db.version(1).stores({
@@ -123,6 +130,14 @@ db.version(3).stores({
 db.version(4).stores({
   favorites: 'id, timestamp',
 });
+
+// v5：直播 M3U 订阅本地缓存（跨刷新秒开，配合后台静默更新）
+db.version(5).stores({
+  livePlaylists: 'url, updatedAt',
+});
+
+export const LIVE_PLAYLIST_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_LIVE_PLAYLIST_CACHE = 60;
 
 export const MAX_HISTORY = 100;
 export const MAX_SEARCH_HISTORY = 10;
@@ -270,6 +285,37 @@ export async function saveLiveProbeResults(entries: Record<string, LiveProbeEntr
 
 export async function clearLiveProbeResultsDb(): Promise<void> {
   await db.liveProbe.clear();
+}
+
+// —— 直播 M3U 播放列表本地缓存（跨刷新秒开，配合后台静默更新） ——
+
+export async function loadLivePlaylists(urls: string[]): Promise<Record<string, LivePlaylistCacheEntry>> {
+  if (urls.length === 0) return {};
+  try {
+    const rows = await db.livePlaylists.bulkGet(urls);
+    const now = Date.now();
+    const out: Record<string, LivePlaylistCacheEntry> = {};
+    for (const row of rows) {
+      if (!row || now - row.updatedAt >= LIVE_PLAYLIST_CACHE_MAX_AGE_MS) continue;
+      out[row.url] = row;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveLivePlaylist(url: string, playlist: LivePlaylistResponse): Promise<void> {
+  try {
+    await db.livePlaylists.put({ url, playlist, updatedAt: Date.now() });
+    const count = await db.livePlaylists.count();
+    if (count > MAX_LIVE_PLAYLIST_CACHE) {
+      const oldest = await db.livePlaylists.orderBy('updatedAt').limit(count - MAX_LIVE_PLAYLIST_CACHE).toArray();
+      await db.livePlaylists.bulkDelete(oldest.map((o) => o.url));
+    }
+  } catch {
+    // 本地缓存写入失败（如隐私模式/配额满）静默忽略，不影响在线拉取
+  }
 }
 
 // —— 配置导入导出（兼容旧版 LibreTV-Settings JSON 结构的导出格式） ——

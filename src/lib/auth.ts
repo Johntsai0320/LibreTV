@@ -11,6 +11,8 @@ import crypto from 'node:crypto';
 
 export const SESSION_COOKIE = 'ltv_session';
 const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 天
+const CAST_TOKEN_TTL_MS = 4 * 60 * 60 * 1000; // 4 小时（投屏设备短时流访问令牌）
+const CAST_TOKEN_PREFIX = 'cast-stream:';
 
 export function getPassword(): string {
   return process.env.PASSWORD || '';
@@ -29,27 +31,45 @@ function hmac(payload: string): string {
   return crypto.createHmac('sha256', getSecret()).update(payload).digest('hex');
 }
 
-/** 生成签名会话 token：`<expiresAtMs>.<hmac>` */
-export function signSession(): { token: string; expiresAt: number } {
-  const expiresAt = Date.now() + SESSION_TTL_MS;
+function signExpiringToken(ttlMs: number, prefix = ''): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + ttlMs;
   const payload = String(expiresAt);
-  return { token: `${payload}.${hmac(payload)}`, expiresAt };
+  return { token: `${payload}.${hmac(prefix + payload)}`, expiresAt };
 }
 
-/** 校验会话 token 的签名与有效期 */
-export function verifySession(token: string | undefined | null): boolean {
+function verifyExpiringToken(token: string | undefined | null, prefix = ''): boolean {
   if (!token) return false;
   const dot = token.lastIndexOf('.');
   if (dot <= 0) return false;
   const payload = token.slice(0, dot);
   const sig = token.slice(dot + 1);
-  const expected = hmac(payload);
+  const expected = hmac(prefix + payload);
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
   const expiresAt = parseInt(payload, 10);
   if (!Number.isFinite(expiresAt)) return false;
   return Date.now() < expiresAt;
+}
+
+/** 生成签名会话 token：`<expiresAtMs>.<hmac>` */
+export function signSession(): { token: string; expiresAt: number } {
+  return signExpiringToken(SESSION_TTL_MS);
+}
+
+/** 校验会话 token 的签名与有效期 */
+export function verifySession(token: string | undefined | null): boolean {
+  return verifyExpiringToken(token);
+}
+
+/** 生成投屏专用短时流令牌（域隔离前缀，不可冒充会话 cookie） */
+export function signCastToken(ttlMs = CAST_TOKEN_TTL_MS): { token: string; expiresAt: number } {
+  return signExpiringToken(ttlMs, CAST_TOKEN_PREFIX);
+}
+
+/** 校验投屏流令牌的签名与有效期 */
+export function verifyCastToken(token: string | undefined | null): boolean {
+  return verifyExpiringToken(token, CAST_TOKEN_PREFIX);
 }
 
 /** 恒定时间比较密码（比较 sha256 摘要避免长度泄漏） */

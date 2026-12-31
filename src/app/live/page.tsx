@@ -24,11 +24,17 @@ const LivePlayer = dynamic(() => import('@/components/live-player').then((m) => 
 });
 import { LiveChannelList, type LiveChannelItem } from '@/components/live-channel-list';
 import { LiveEpgPanel } from '@/components/live-epg-panel';
+import { TvCastBar, TvCastModal } from '@/components/tv-cast-modal';
+import { useTvCast } from '@/components/use-tv-cast';
+import { Icon } from '@/components/icon';
+import { useToast } from '@/components/toast';
 import { Spinner } from '@/components/states';
 import { useAuth } from '@/components/auth';
 import { allLiveSources, useAppStore } from '@/lib/store';
 import { qualityLabel } from '@/lib/quality';
-import type { LiveMediaInfo } from '@/components/live-player';
+import { isLoopbackOrigin, needsProxyForCast, type CastMediaTarget } from '@/lib/tv-cast';
+import { parseYouTubeLiveTarget } from '@/lib/youtube';
+import type { LiveMediaInfo, LivePlayerHandle } from '@/components/live-player';
 import { cn } from '@/lib/utils';
 import { SmartImage } from '@/components/smart-image';
 
@@ -49,6 +55,7 @@ export default function LivePage() {
 function LiveContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { toast } = useToast();
   // 精确订阅所需字段：任何其他 store 变化（如测活写回）不应触发本组件重渲染
   const liveSelectedUrls = useAppStore((s) => s.liveSelectedUrls);
   const liveEnvSources = useAppStore((s) => s.liveEnvSources);
@@ -63,6 +70,12 @@ function LiveContent() {
   const [listOpen, setListOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<LiveMediaInfo | null>(null);
+  const [castOpen, setCastOpen] = useState(false);
+  const livePlayerRef = useRef<LivePlayerHandle | null>(null);
+  const tvCast = useTvCast({
+    enabled: verified,
+    onCastStarted: () => livePlayerRef.current?.pause(),
+  });
   const [idbCache, setIdbCache] = useState<Record<string, LivePlaylistCacheEntry>>({});
   const [checkedUrls, setCheckedUrls] = useState<ReadonlySet<string>>(() => new Set());
   const requestedIdbRef = useRef(new Set<string>());
@@ -184,6 +197,40 @@ function LiveContent() {
       useAppStore.getState().recordLivePlaybackQuality(currentChannelRef.current.url, info.width, info.height);
     }
   }, []);
+
+  const handlePlayerHandle = useCallback((handle: LivePlayerHandle | null) => {
+    livePlayerRef.current = handle;
+  }, []);
+
+  const castTarget = useMemo<CastMediaTarget | null>(() => {
+    if (!currentChannel) return null;
+    const yt = parseYouTubeLiveTarget(currentChannel.url);
+    return {
+      url: currentChannel.url,
+      title: currentChannel.name,
+      subtitle: currentChannel.group,
+      poster: currentChannel.logo,
+      isLive: true,
+      referrer: currentChannel.referrer,
+      userAgent: currentChannel.userAgent,
+      isYouTube: Boolean(yt),
+      youtubeWatchUrl: yt && 'watchUrl' in yt ? yt.watchUrl : undefined,
+    };
+  }, [currentChannel]);
+
+  // 已连接电视时换台自动同步到电视
+  useEffect(() => {
+    if (!tvCast.connected || !castTarget) return;
+    if (castTarget.url === tvCast.castingUrl) return;
+    if (castTarget.isYouTube) {
+      toast('此频道为 YouTube 直播，请在 YouTube App 中投屏', 'info');
+      return;
+    }
+    const isLoopback = typeof window !== 'undefined' ? isLoopbackOrigin(window.location.origin) : false;
+    const mode = needsProxyForCast(castTarget) && !isLoopback ? 'proxy' : 'direct';
+    void tvCast.loadOnConnectedTv(castTarget, mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [castTarget?.url, tvCast.connected]);
 
   const selectChannel = useCallback(
     (c: LiveChannelItem) => {
@@ -324,6 +371,8 @@ function LiveContent() {
                   onNextChannel={goNextChannel}
                   volumeBoost={volumeBoost}
                   onMediaInfo={handleMediaInfo}
+                  onCast={() => setCastOpen(true)}
+                  onPlayerHandle={handlePlayerHandle}
                 />
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-black">
@@ -340,6 +389,7 @@ function LiveContent() {
                 </div>
               )}
             </div>
+            <TvCastBar cast={tvCast} isLive onOpenModal={() => setCastOpen(true)} />
 
             {/* 频道信息条 */}
             {currentChannel && (
@@ -483,6 +533,20 @@ function LiveContent() {
                     </svg>
                   </button>
                   <button
+                    type="button"
+                    className={cn(
+                      'rounded-md p-2 transition-colors',
+                      tvCast.connected
+                        ? 'text-accent bg-accent/10'
+                        : 'text-muted hover:text-accent hover:bg-hover'
+                    )}
+                    aria-label="投屏到电视"
+                    title={tvCast.connected ? `正在投屏至 ${tvCast.deviceName || '电视'}` : '投屏到电视'}
+                    onClick={() => setCastOpen(true)}
+                  >
+                    <Icon name="cast" className="w-4 h-4" />
+                  </button>
+                  <button
                     className="rounded-md p-2 text-muted hover:text-accent hover:bg-hover transition-colors"
                     aria-label="复制播放地址"
                     title="复制播放地址"
@@ -598,6 +662,16 @@ function LiveContent() {
           </button>
         )}
       </main>
+
+      {castOpen && castTarget && (
+        <TvCastModal
+          open={castOpen}
+          onClose={() => setCastOpen(false)}
+          target={castTarget}
+          cast={tvCast}
+          getVideoElement={() => livePlayerRef.current?.getVideoElement() ?? null}
+        />
+      )}
     </div>
   );
 }

@@ -7,7 +7,9 @@ import {
   checkRateLimit,
   clearRateLimit,
   sessionFromCookieHeader,
+  signCastToken,
   signSession,
+  verifyCastToken,
   verifySession,
 } from './auth';
 
@@ -65,6 +67,28 @@ describe('signSession / verifySession', () => {
     expect(verifySession('no-dot-token')).toBe(false);
     expect(verifySession('.sig')).toBe(false);
     expect(verifySession('abc.not-hex-sig')).toBe(false);
+  });
+});
+
+describe('signCastToken / verifyCastToken', () => {
+  it('校验有效投屏令牌并在过期或篡改后拒绝', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const { token, expiresAt } = signCastToken();
+    expect(expiresAt).toBe(Date.now() + 4 * 60 * 60 * 1000);
+    expect(verifyCastToken(token)).toBe(true);
+    expect(verifyCastToken(token + 'x')).toBe(false);
+
+    vi.setSystemTime(new Date('2026-01-01T05:00:00Z'));
+    expect(verifyCastToken(token)).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('与会话 token 严格域隔离（互不通用）', () => {
+    const session = signSession().token;
+    const cast = signCastToken().token;
+    expect(verifyCastToken(session)).toBe(false);
+    expect(verifySession(cast)).toBe(false);
   });
 });
 

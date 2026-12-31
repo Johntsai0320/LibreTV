@@ -33,6 +33,9 @@ export interface LiveProbeResult {
   timedOut?: boolean;
   /** 分片吞吐估算（kbps）：低于阈值的源前端标记为「源限速」 */
   kbps?: number;
+  /** 探测到的视频宽高 */
+  width?: number;
+  height?: number;
 }
 
 /** /api/status 的 React Query key：Providers 与 AuthProvider 共用，避免同一页面重复请求 */

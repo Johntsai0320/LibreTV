@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { fetchUpstreamWithMeta } from '@/lib/fetch-utils';
 import { withHostLimit } from '@/lib/host-gate';
+import { looksLikeMp4, parseMp4VideoResolution, parseTsVideoResolution } from '@/lib/codec-parse';
 import { resolveLiveReferer } from '@/lib/live-headers';
 import { parseYouTubeLiveTarget } from '@/lib/youtube';
 
@@ -59,6 +60,12 @@ const THROUGHPUT_BYTES = 128 * 1024;
 const THROUGHPUT_BUDGET_MS = 2500;
 /** 吞吐采样所需的最低剩余预算：预算不足时跳过采样，避免拖长探测长尾 */
 const THROUGHPUT_MIN_REMAINING_MS = 1500;
+/** HLS 分片分辨率前缀解析上限：SPS 或 MP4 moov 均位于分片开头，96KB 足够且无需额外请求 */
+const RESOLUTION_PREFIX_BYTES = 96 * 1024;
+/** 直链 TS 前缀上限：高码率直播（~10Mbps）中途接入 GOP 需 ~0.5s 数据才能遇到下一组 SPS */
+const DIRECT_PREFIX_BYTES = 768 * 1024;
+/** 直链前缀读取单独预算：超时仍视为可达（head），不拖慢批量测活 */
+const DIRECT_PREFIX_BUDGET_MS = 2000;
 /**
  * 结果缓存：成功结果稳定，失败可能是瞬断，分开设置。
  * 成功 30min：客户端结果本身有 6h TTL，这里覆盖多用户/多轮补测场景，避免重复打上游；
@@ -89,6 +96,9 @@ interface ProbeOutcome {
   timedOut?: boolean;
   /** 分片吞吐估算（kbps）：低于阈值的源前端标记为「源限速」琥珀色 */
   kbps?: number;
+  /** 探测到的视频宽高（来自 master playlist 或分片/直链前缀解析） */
+  width?: number;
+  height?: number;
 }
 
 interface FetchHeadResult {
@@ -98,6 +108,8 @@ interface FetchHeadResult {
   finalUrl: string;
   contentType: string;
   isM3u8: boolean;
+  width?: number;
+  height?: number;
 }
 
 /**
@@ -161,8 +173,88 @@ function isM3u8Manifest(url: string, finalUrl: string, contentType: string): boo
   );
 }
 
+function hasTsSync(buf: Uint8Array): boolean {
+  const limit = Math.min(188, buf.length - 188);
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0x47 && buf[i + 188] === 0x47) return true;
+  }
+  return false;
+}
+
+function parsePrefixResolution(sample: Uint8Array): { width: number; height: number } | undefined {
+  if (sample.length < 12) return undefined;
+  return looksLikeMp4(sample) ? parseMp4VideoResolution(sample) : parseTsVideoResolution(sample);
+}
+
+/** 读取流前缀（最多 maxBytes / budgetMs）用于解析直链分辨率；MP4/TS 命中即停，非 MP4/TS 在首个 ≥376B chunk 后立即断开 */
+async function readPrefixForResolution(
+  res: Response,
+  maxBytes: number,
+  budgetMs: number
+): Promise<{ width: number; height: number } | undefined> {
+  if (!res.body) return undefined;
+  const reader = res.body.getReader();
+  const buf = new Uint8Array(maxBytes);
+  let total = 0;
+  let lastCheckedLen = 0;
+  const CHECK_STEP = 64 * 1024;
+  const deadline = performance.now() + budgetMs;
+  const finalParse = () => {
+    if (total < 12) return undefined;
+    const sample = buf.subarray(0, total);
+    if (looksLikeMp4(sample) || total < 376 || hasTsSync(buf.subarray(0, Math.min(total, 752)))) {
+      return parsePrefixResolution(sample);
+    }
+    return undefined;
+  };
+  try {
+    while (total < maxBytes) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let chunk: ReadableStreamReadResult<Uint8Array> | null;
+      try {
+        chunk = await Promise.race([
+          reader.read(),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!chunk || chunk.done) break;
+      if (chunk.value && chunk.value.length > 0) {
+        const copyLen = Math.min(chunk.value.length, maxBytes - total);
+        buf.set(chunk.value.subarray(0, copyLen), total);
+        total += copyLen;
+        if (total >= 12) {
+          const sample = buf.subarray(0, total);
+          if (looksLikeMp4(sample)) {
+            const parsed = parseMp4VideoResolution(sample);
+            if (parsed) return parsed;
+            if (total >= RESOLUTION_PREFIX_BYTES) break;
+          } else if (total >= 376 && !hasTsSync(buf.subarray(0, Math.min(total, 752)))) {
+            break;
+          } else if (total - lastCheckedLen >= CHECK_STEP) {
+            lastCheckedLen = total;
+            const parsed = parseTsVideoResolution(sample);
+            if (parsed) return parsed;
+          }
+        }
+      }
+    }
+    return finalParse();
+  } catch {
+    return finalParse();
+  } finally {
+    try { await reader.cancel(); } catch { /* 忽略 */ }
+    try { await res.body.cancel(); } catch { /* 忽略 */ }
+  }
+}
+
 /**
- * 请求一个资源，拿到响应头即断开 body（m3u8 额外读取文本以供解析）。
+ * 请求一个资源，拿到响应头即断开 body（m3u8 额外读取文本以供解析；直链额外读取最多 768KB 解析分辨率）。
  *
  * range 仅用于分片级探测：部分源（openresty 等）对 Range 请求严格截断，
  * 若给 manifest 也带 `Range: bytes=0-1` 会只拿到 2 字节（如 `#E`），
@@ -194,13 +286,25 @@ async function fetchHeadersOnly(
   const isM3u8 = isM3u8Manifest(url, finalUrl, contentType);
 
   let text: string | undefined;
+  let width: number | undefined;
+  let height: number | undefined;
   if (isM3u8) {
     // m3u8 是小文本，读取以供解析；分片则不读取
     text = await res.text();
+  } else if (res.ok && !range && !isWebPageType(contentType) && res.body) {
+    const parsed = await readPrefixForResolution(
+      res,
+      DIRECT_PREFIX_BYTES,
+      Math.min(DIRECT_PREFIX_BUDGET_MS, Math.max(300, timeoutMs))
+    );
+    if (parsed) {
+      width = parsed.width;
+      height = parsed.height;
+    }
   } else if (res.body) {
     try { await res.body.cancel(); } catch { /* 忽略 */ }
   }
-  return { ok: res.ok, status: res.status, text, finalUrl, contentType, isM3u8 };
+  return { ok: res.ok, status: res.status, text, finalUrl, contentType, isM3u8, width, height };
 }
 
 /**
@@ -249,6 +353,35 @@ function extractCodecs(content: string): string | undefined {
   return m?.[1]?.trim() || undefined;
 }
 
+/**
+ * 提取 master playlist 中显式声明的最高档位 RESOLUTION（不按 BANDWIDTH 臆测，
+ * 缺失时回退到真实分片 SPS/MP4 解析）。若存在非 mp2v 轨道则优先忽略 MPEG-2。
+ */
+function extractMasterResolution(content: string): { width: number; height: number } | undefined {
+  if (!content.includes('#EXT-X-STREAM-INF')) return undefined;
+  const candidates: Array<{ width: number; height: number; isMpeg2: boolean }> = [];
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+    const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    if (!resMatch) continue;
+    const width = parseInt(resMatch[1], 10);
+    const height = parseInt(resMatch[2], 10);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) continue;
+    const codec = line.match(/CODECS="([^"]+)"/i)?.[1]?.trim() || '';
+    candidates.push({ width, height, isMpeg2: /^mp2v\b/i.test(codec) });
+  }
+  const nonMpeg2 = candidates.filter((c) => !c.isMpeg2);
+  const pool = nonMpeg2.length > 0 ? nonMpeg2 : candidates;
+  if (pool.length === 0) return undefined;
+  pool.sort(
+    (a, b) =>
+      Math.min(b.width, b.height) - Math.min(a.width, a.height) ||
+      b.width * b.height - a.width * a.height
+  );
+  return { width: pool[0].width, height: pool[0].height };
+}
+
 const HEADER_OK = /^#EXTM3U/;
 
 function elapsed(start: number): number {
@@ -257,14 +390,14 @@ function elapsed(start: number): number {
 
 /**
  * 分片吞吐采样：Range 拉 128KB（或 2.5s 截止），按实际收到的字节数估算 kbps。
- * 与分片可达性检查是两次独立请求（前者只取响应头即 cancel）。
- * 服务器忽略 Range 时按整段返回，读到 THROUGHPUT_BYTES 即停，不影响估算。
+ * 当 captureResolution=true 时顺带缓存前 96KB 用于解析 SPS/MP4 分辨率（零额外请求）。
  */
 async function measureThroughput(
   segmentUrl: string,
   referer?: string,
-  userAgent?: string
-): Promise<number | undefined> {
+  userAgent?: string,
+  captureResolution = false
+): Promise<{ kbps?: number; width?: number; height?: number }> {
   const start = performance.now();
   try {
     const { res } = await fetchUpstreamWithMeta(segmentUrl, {
@@ -278,27 +411,49 @@ async function measureThroughput(
       },
       allowPrivate: true,
     });
-    if (!res.ok || !res.body) return undefined;
+    if (!res.ok || !res.body) return {};
     const reader = res.body.getReader();
     let bytes = 0;
+    const prefix = captureResolution ? new Uint8Array(RESOLUTION_PREFIX_BYTES) : undefined;
+    let prefixLen = 0;
     for (;;) {
       const remaining = THROUGHPUT_BUDGET_MS - (performance.now() - start);
       if (remaining <= 0) break;
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), remaining)),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let chunk: ReadableStreamReadResult<Uint8Array> | null;
+      try {
+        chunk = await Promise.race([
+          reader.read(),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (!chunk || chunk.done) break;
-      bytes += chunk.value?.length ?? 0;
+      const val = chunk.value;
+      if (val && val.length > 0) {
+        if (prefix && prefixLen < RESOLUTION_PREFIX_BYTES) {
+          const copyLen = Math.min(val.length, RESOLUTION_PREFIX_BYTES - prefixLen);
+          prefix.set(val.subarray(0, copyLen), prefixLen);
+          prefixLen += copyLen;
+        }
+        bytes += val.length;
+      }
       if (bytes >= THROUGHPUT_BYTES) break;
     }
     try { await reader.cancel(); } catch { /* 忽略 */ }
     try { await res.body.cancel(); } catch { /* 忽略 */ }
     const secs = (performance.now() - start) / 1000;
-    if (bytes <= 0 || secs < 0.05) return undefined;
-    return Math.round((bytes * 8) / secs / 1000);
+    const kbps = bytes > 0 && secs >= 0.05 ? Math.round((bytes * 8) / secs / 1000) : undefined;
+    const parsed = prefix ? parsePrefixResolution(prefix.subarray(0, prefixLen)) : undefined;
+    return {
+      kbps,
+      ...(parsed ? { width: parsed.width, height: parsed.height } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -390,7 +545,15 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
           error: `返回内容不是流媒体（${entry.contentType.split(';')[0]}）`,
         };
       }
-      return { url, ok: true, status: entry.status, ms: elapsed(start), level: 'head' };
+      return {
+        url,
+        ok: true,
+        status: entry.status,
+        ms: elapsed(start),
+        level: 'head',
+        ...(entry.width ? { width: entry.width } : {}),
+        ...(entry.height ? { height: entry.height } : {}),
+      };
     }
 
     // m3u8 必须含 #EXTM3U 头，否则是伪装的 HTML/错误页
@@ -404,6 +567,7 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
     let mediaUrl = entry.finalUrl;
     let mediaText = entryText;
     let codec = extractCodecs(entryText);
+    let resolution = extractMasterResolution(entryText);
     const variant = firstVariantUrl(entryText, entry.finalUrl);
     if (variant === undefined) {
       return { url, ok: false, ms: elapsed(start), error: 'playlist 中没有可用的流地址' };
@@ -423,13 +587,22 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
       mediaUrl = variantRes.finalUrl;
       mediaText = variantText;
       codec = codec ?? extractCodecs(variantText);
+      resolution = resolution ?? extractMasterResolution(variantText);
     }
 
     // 第三级：分片
     const segmentUrl = lastSegmentUrl(mediaText, mediaUrl);
     if (!segmentUrl) {
       // 空 media playlist（直播源刚启动/无分片）视为 manifest 级通过
-      return { url, ok: true, status: entry.status, ms: elapsed(start), level: 'manifest', codec };
+      return {
+        url,
+        ok: true,
+        status: entry.status,
+        ms: elapsed(start),
+        level: 'manifest',
+        codec,
+        ...(resolution ? { width: resolution.width, height: resolution.height } : {}),
+      };
     }
     const segmentStart = performance.now();
     const segment = await fetchHeadersOnly(
@@ -452,11 +625,14 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
         error: `分片响应 ${segment.status}`,
       };
     }
-    // 分片可达：采样实际吞吐，识别「可达但限速」的源（绿点却播不了的主因）
-    const kbps =
+    // 分片可达：采样实际吞吐，识别「可达但限速」的源；若尚未拿到分辨率，顺带解析前 96KB
+    const sampled =
       remaining() > THROUGHPUT_MIN_REMAINING_MS
-        ? await measureThroughput(segmentUrl, referer, userAgent)
+        ? await measureThroughput(segmentUrl, referer, userAgent, !resolution)
         : undefined;
+    if (!resolution && sampled?.width && sampled?.height) {
+      resolution = { width: sampled.width, height: sampled.height };
+    }
     return {
       url,
       ok: true,
@@ -464,7 +640,8 @@ async function probeOne(url: string, headerSpec?: ProbeHeaderSpec): Promise<Prob
       ms: segmentMs,
       level: 'segment',
       codec,
-      kbps,
+      kbps: sampled?.kbps,
+      ...(resolution ? { width: resolution.width, height: resolution.height } : {}),
     };
   } catch (err) {
     const timedOut = performance.now() >= deadline;

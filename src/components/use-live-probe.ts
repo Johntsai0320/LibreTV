@@ -25,6 +25,10 @@ export interface ProbeResult {
   timedOut?: boolean;
   /** 分片吞吐估算（kbps），低于阈值为「源限速」 */
   kbps?: number;
+  /** 视频宽高（来自测活或播放实测） */
+  width?: number;
+  height?: number;
+  qualityFrom?: 'play' | 'probe';
 }
 
 const CHUNK_SIZE = 50;
@@ -81,6 +85,9 @@ export function useLiveProbe() {
               codec: e.codec,
               timedOut: e.timedOut,
               kbps: e.kbps,
+              width: e.width,
+              height: e.height,
+              qualityFrom: e.qualityFrom,
             };
       if (!known || known.timestamp !== e.timestamp) identities.set(url, { timestamp: e.timestamp, result });
       map.set(url, result);
@@ -207,6 +214,9 @@ export function useLiveProbe() {
                   codec: r.codec,
                   timedOut: r.timedOut,
                   kbps: r.kbps,
+                  width: r.width,
+                  height: r.height,
+                  ...(r.height ? { qualityFrom: 'probe' as const } : {}),
                   timestamp: Date.now(),
                 };
                 done++;

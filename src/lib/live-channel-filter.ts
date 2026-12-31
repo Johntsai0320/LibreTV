@@ -16,9 +16,11 @@ export interface ProbeLike {
   level?: 'segment' | 'manifest' | 'head';
   timedOut?: boolean;
   kbps?: number;
+  width?: number;
+  height?: number;
 }
 
-export type LiveSortMode = 'default' | 'name' | 'group' | 'probe' | 'recent';
+export type LiveSortMode = 'default' | 'name' | 'group' | 'probe' | 'quality' | 'recent';
 export type AliveFilter = 'off' | 'ok' | 'green';
 
 /**
@@ -127,6 +129,12 @@ export function probeRank(probe: ProbeLike | undefined): number {
   return probe.timedOut ? 3 : 4;
 }
 
+/** 用于「画质优先」排序的有效短边高度（失败或未探测返回 0） */
+export function effectiveQualityHeight(probe: ProbeLike | undefined): number {
+  if (!probe?.ok || !probe.height || probe.height <= 0) return 0;
+  return probe.width && probe.width > 0 ? Math.min(probe.width, probe.height) : probe.height;
+}
+
 export interface SortContext {
   /** url → 最近观看序（liveRecent 下标，越小越近） */
   recentOrder?: Map<string, number>;
@@ -158,6 +166,20 @@ export function sortChannels<T extends KeywordMatchable & { url: string }>(
         const rank = probeRank(pa) - probeRank(pb);
         if (rank !== 0) return rank;
         // 同级内：有吞吐数据的按带宽降序，否则按分片延迟升序
+        if (pa?.kbps != null && pb?.kbps != null && pa.kbps !== pb.kbps) return pb.kbps - pa.kbps;
+        return (pa?.ms ?? Number.POSITIVE_INFINITY) - (pb?.ms ?? Number.POSITIVE_INFINITY);
+      });
+      break;
+    }
+    case 'quality': {
+      const probeOf = ctx.probeOf;
+      out.sort((a, b) => {
+        const pa = probeOf?.(a.url);
+        const pb = probeOf?.(b.url);
+        const diff = effectiveQualityHeight(pb) - effectiveQualityHeight(pa);
+        if (diff !== 0) return diff;
+        const rank = probeRank(pa) - probeRank(pb);
+        if (rank !== 0) return rank;
         if (pa?.kbps != null && pb?.kbps != null && pa.kbps !== pb.kbps) return pb.kbps - pa.kbps;
         return (pa?.ms ?? Number.POSITIVE_INFINITY) - (pb?.ms ?? Number.POSITIVE_INFINITY);
       });

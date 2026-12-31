@@ -378,4 +378,201 @@ describe('POST /api/live/probe', () => {
     expect(seenReferers.length).toBeGreaterThan(0);
     expect(seenReferers.every((r) => r === 'https://mov3.co/')).toBe(true);
   });
+
+  /** 构造最小 fMP4 prefix（ftyp + moov/stsd/avc1），供 codec-parse 提取指定宽高 */
+  function makeMp4Box(type: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+    const out = new Uint8Array(8 + payload.length);
+    new DataView(out.buffer).setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  }
+
+  function makeAvc1Mp4Sample(width: number, height: number): Uint8Array<ArrayBuffer> {
+    const entryPayload = new Uint8Array(28);
+    new DataView(entryPayload.buffer).setUint16(24, width, false);
+    new DataView(entryPayload.buffer).setUint16(26, height, false);
+    const avc1 = makeMp4Box('avc1', entryPayload);
+    const stsdPayload = new Uint8Array(8 + avc1.length);
+    stsdPayload.set(avc1, 8);
+    const stsd = makeMp4Box('stsd', stsdPayload);
+    const moov = makeMp4Box('moov', stsd);
+    const ftyp = makeMp4Box('ftyp', new Uint8Array(4));
+    const out = new Uint8Array(ftyp.length + moov.length);
+    out.set(ftyp, 0);
+    out.set(moov, ftyp.length);
+    return out;
+  }
+
+  it('从 master playlist 提取最高非 MPEG-2 档位的 RESOLUTION', async () => {
+    const masterWithRes = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=14256000,CODECS="hvc1.1.6.L120.B0,mp4a.40.2",RESOLUTION=1440x1080',
+      'hevc/stream.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=20256000,CODECS="mp2v.61,mp4a.40.2",RESOLUTION=1920x1080',
+      'mpeg2/stream.m3u8',
+      '',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/res-master.m3u8')) return jsonRes(masterWithRes, 'application/vnd.apple.mpegurl');
+        if (url.includes('/stream.m3u8')) return jsonRes(MEDIA, 'application/vnd.apple.mpegurl');
+        return new Response('x', { status: 206, headers: { 'content-type': 'video/mp2t' } });
+      })
+    );
+
+    const res = await POST(makeRequest(['https://res.test/res-master.m3u8'], true));
+    const [line] = await readNdjson(res);
+    expect(line).toMatchObject({ ok: true, level: 'segment', width: 1440, height: 1080 });
+  });
+
+  it('单码率 media playlist 在既有 128KB 采样内解析分片分辨率（零额外请求）', async () => {
+    const sample = makeAvc1Mp4Sample(1280, 720);
+    const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const h = (init?.headers ?? {}) as Record<string, string>;
+      if (url.includes('/single-media.m3u8')) return jsonRes(MEDIA, 'application/vnd.apple.mpegurl');
+      if (h.Range === 'bytes=0-1') {
+        return new Response(new Uint8Array([0, 0]), { status: 206, headers: { 'content-type': 'video/mp4' } });
+      }
+      return new Response(sample, { status: 206, headers: { 'content-type': 'video/mp4' } });
+    });
+    vi.stubGlobal('fetch', fn);
+
+    const res = await POST(makeRequest(['https://single.test/single-media.m3u8'], true));
+    const [line] = await readNdjson(res);
+    expect(line).toMatchObject({ ok: true, level: 'segment', width: 1280, height: 720 });
+    // 仅 manifest + bytes=0-1 可达性 + bytes=0-131071 吞吐采样，共 3 次请求
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+
+  it('直链流在前缀读取内提取宽高并保持 level=head', async () => {
+    const sample = makeAvc1Mp4Sample(1920, 1080);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(sample, { status: 200, headers: { 'content-type': 'application/octet-stream' } }))
+    );
+
+    const res = await POST(makeRequest(['https://direct-res.test/stream/hd'], true));
+    const [line] = await readNdjson(res);
+    expect(line).toMatchObject({ ok: true, level: 'head', width: 1920, height: 1080 });
+  });
+
+  function makeTsPkt(pid: number, payload: Uint8Array, payloadStart: boolean): Uint8Array {
+    const pkt = new Uint8Array(188).fill(0xff);
+    pkt[0] = 0x47;
+    pkt[1] = (payloadStart ? 0x40 : 0x00) | ((pid >> 8) & 0x1f);
+    pkt[2] = pid & 0xff;
+    pkt[3] = 0x10;
+    pkt.set(payload.subarray(0, 184), 4);
+    return pkt;
+  }
+
+  function make1080pSpsNal(): Uint8Array {
+    // Minimal H.264 High profile SPS for 1920x1080 (120x68 MBs, cropBottom=4)
+    const bits: number[] = [];
+    const wb = (v: number, n: number) => {
+      for (let i = n - 1; i >= 0; i--) bits.push((v >> i) & 1);
+    };
+    const wue = (v: number) => {
+      const k = v + 1;
+      const w = k.toString(2).length;
+      for (let i = 0; i < w - 1; i++) bits.push(0);
+      wb(k, w);
+    };
+    wb(100, 8); wb(0, 8); wb(40, 8); wue(0);
+    wue(1); wue(0); wue(0); wb(0, 1); wb(0, 1);
+    wue(0); wue(0); wue(2); wue(2); wb(0, 1);
+    wue(119); wue(67); wb(1, 1); wb(1, 1);
+    wb(1, 1); wue(0); wue(0); wue(0); wue(4); wb(1, 1);
+    const out = new Uint8Array(Math.ceil(bits.length / 8));
+    bits.forEach((b, i) => { out[i >> 3] |= b << (7 - (i & 7)); });
+    return out;
+  }
+
+  it('非 TS / 非 MP4 直链流在首个 >=376B chunk 后立即取消读取', async () => {
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        const chunk = new Uint8Array(512);
+        if (pulls === 1) chunk.set([0x46, 0x4c, 0x56, 0x01]); // 'FLV'
+        controller.enqueue(chunk);
+        if (pulls >= 100) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200, headers: { 'content-type': 'video/x-flv' } }))
+    );
+
+    const res = await POST(makeRequest(['https://flv-early.test/live.flv'], true));
+    const [line] = await readNdjson(res);
+    expect(line).toMatchObject({ ok: true, level: 'head' });
+    expect(line.width).toBeUndefined();
+    expect(line.height).toBeUndefined();
+    expect(cancelled).toBe(true);
+    expect(pulls).toBe(1);
+  });
+
+  it('直链 TS 流 SPS 超过 96KB 时仍能解析宽高并提前停止读取', async () => {
+    const nullPkt = makeTsPkt(0x1fff, new Uint8Array(184), false);
+    const pat = makeTsPkt(
+      0x0000,
+      new Uint8Array([0, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0x00, 0, 0, 0, 0]),
+      true
+    );
+    const pmt = makeTsPkt(
+      0x1000,
+      new Uint8Array([0, 0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 0x00, 0xf0, 0, 0x1b, 0xe1, 0x00, 0xf0, 0, 0, 0, 0, 0]),
+      true
+    );
+    const sps = make1080pSpsNal();
+    const pes = new Uint8Array(9 + 4 + 1 + sps.length + 5);
+    pes.set([0x00, 0x00, 0x01, 0xe0, 0, 0, 0x80, 0, 0], 0);
+    pes.set([0x00, 0x00, 0x00, 0x01, 0x67], 9);
+    pes.set(sps, 14);
+    pes.set([0x00, 0x00, 0x00, 0x01, 0x68], 14 + sps.length);
+    const videoPkt = makeTsPkt(0x0100, pes, true);
+
+    // Construct 64KB chunks: chunks 0..2 are ~192KB null TS packets; chunk 3 starts with PAT/PMT/SPS; chunks 4..15 keep streaming past 768KB
+    const chunkSize = 340 * 188; // 63,920 bytes (~64KB), TS-aligned
+    let pulledBytes = 0;
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const buf = new Uint8Array(chunkSize);
+        for (let off = 0; off < chunkSize; off += 188) buf.set(nullPkt, off);
+        if (pulls === 3) {
+          buf.set(pat, 0);
+          buf.set(pmt, 188);
+          buf.set(videoPkt, 376);
+        }
+        pulls++;
+        pulledBytes += buf.length;
+        controller.enqueue(buf);
+        if (pulls >= 16) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200, headers: { 'content-type': 'application/octet-stream' } }))
+    );
+
+    const res = await POST(makeRequest(['https://ts-midgop.test/stream/nhkg'], true));
+    const [line] = await readNdjson(res);
+    expect(line).toMatchObject({ ok: true, level: 'head', width: 1920, height: 1080 });
+    expect(cancelled).toBe(true);
+    expect(pulledBytes).toBeLessThan(768 * 1024);
+  });
 });

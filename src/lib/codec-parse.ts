@@ -166,24 +166,22 @@ export function parseH264Sps(rbsp: Uint8Array): MediaResolution | undefined {
   }
 }
 
-/** Annex-B 流的起始码位置（00 00 01） */
-function findStartCodes(es: Uint8Array, limit = 64): number[] {
-  const positions: number[] = [];
-  for (let i = 2; i < es.length && positions.length < limit; i++) {
-    if (es[i] === 1 && es[i - 1] === 0 && es[i - 2] === 0) positions.push(i + 1);
-  }
-  return positions;
-}
-
-/** 在 Annex-B 基本流里找 SPS（NAL type 7）的 RBSP */
+/** 在 Annex-B 基本流里找 SPS（NAL type 7）的 RBSP（不限前置 NAL 数量，覆盖直播流中途接入 GOP 场景） */
 export function findH264Sps(es: Uint8Array): Uint8Array | undefined {
-  const starts = findStartCodes(es);
-  for (let i = 0; i < starts.length; i++) {
-    const from = starts[i];
-    const to = i + 1 < starts.length ? starts[i + 1] - 3 : es.length;
+  for (let i = 2; i < es.length; i++) {
+    if (es[i] !== 1 || es[i - 1] !== 0 || es[i - 2] !== 0) continue;
+    const from = i + 1;
+    if (from >= es.length) break;
+    if ((es[from] & 0x1f) !== 7) continue;
+    let to = es.length;
+    for (let j = from + 3; j < es.length; j++) {
+      if (es[j] === 1 && es[j - 1] === 0 && es[j - 2] === 0) {
+        to = j - 2;
+        break;
+      }
+    }
     if (to <= from) continue;
-    const nal = es.subarray(from, to);
-    if ((nal[0] & 0x1f) === 7) return unescapeRbsp(nal.subarray(1));
+    return unescapeRbsp(es.subarray(from + 1, to));
   }
   return undefined;
 }
@@ -191,7 +189,7 @@ export function findH264Sps(es: Uint8Array): Uint8Array | undefined {
 // ——— MPEG-TS ———
 
 const TS_PACKET_SIZE = 188;
-const MAX_ES_BYTES = 256 * 1024;
+const MAX_ES_BYTES = 1024 * 1024;
 
 interface TsPacket {
   pid: number;

@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
 import { Dropdown } from './dropdown';
 import { useAppStore } from '@/lib/store';
+import { qualityLabel } from '@/lib/quality';
 import {
   compileLiveQuery,
   isSlowSource,
@@ -351,6 +352,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
             { value: 'name', label: '名称' },
             { value: 'group', label: '分组' },
             { value: 'probe', label: '可用优先' },
+            { value: 'quality', label: '画质优先' },
             { value: 'recent', label: '最近看' },
           ]}
         />
@@ -580,11 +582,22 @@ const ChannelRow = memo(function ChannelRow({
     probe?.kbps != null && probe.level === 'segment'
       ? ` · ≈${probe.kbps >= 1000 ? `${(probe.kbps / 1000).toFixed(1)}Mbps` : `${probe.kbps}kbps`}`
       : '';
+  const tierHeight =
+    probe?.ok && probe.height
+      ? probe.width
+        ? Math.min(probe.width, probe.height)
+        : probe.height
+      : undefined;
+  const qualityText = qualityLabel(tierHeight);
+  const qualitySourceLabel = probe?.qualityFrom === 'play' ? '播放实测' : '探测画质';
+  const qualityDetail = qualityText
+    ? ` · ${qualityText}${probe?.width && probe?.height ? ` (${probe.width}×${probe.height})` : ''}`
+    : '';
   const probeTitle = probe
     ? probe.ok
       ? slow
-        ? `源限速${speedText.replace(' · ', ' ')}，缓冲跟不上，可能无法流畅播放`
-        : `${levelText}${speedText}${probe.ms != null && probe.level === 'segment' ? ` · 延迟 ${probe.ms}ms` : ''}${isHevc ? ' · H.265 编码，需 Edge/Safari' : ''}`
+        ? `源限速${speedText.replace(' · ', ' ')}，缓冲跟不上，可能无法流畅播放${qualityDetail}`
+        : `${levelText}${speedText}${probe.ms != null && probe.level === 'segment' ? ` · 延迟 ${probe.ms}ms` : ''}${qualityDetail}${isHevc ? ' · H.265 编码，需 Edge/Safari' : ''}`
       : probe.timedOut
         ? `${probe.error || '探测超时'} · 源可能只是慢，可直接试播确认`
         : probe.error || '不可用'
@@ -635,6 +648,21 @@ const ChannelRow = memo(function ChannelRow({
             <span className={cn('text-xs truncate', active ? 'text-accent font-medium' : 'text-content')}>
               {channel.name}
             </span>
+            {qualityText && (
+              <span
+                className={cn(
+                  'shrink-0 rounded-full px-1.5 text-[10px] font-medium tabular-nums',
+                  (tierHeight ?? 0) >= 1080
+                    ? 'bg-accent/15 text-accent'
+                    : (tierHeight ?? 0) >= 480
+                      ? 'bg-chip text-muted'
+                      : 'bg-chip text-faint'
+                )}
+                title={`${qualitySourceLabel}：${qualityText}${probe?.width && probe?.height ? ` (${probe.width}×${probe.height})` : ''}`}
+              >
+                {qualityText}
+              </span>
+            )}
             {isHevc && (
               <span
                 className="shrink-0 rounded-full bg-warning/15 px-1.5 text-[10px] font-medium text-warning"

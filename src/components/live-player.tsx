@@ -53,6 +53,14 @@ function proxyUrl(url: string, referrer?: string, userAgent?: string): string {
   return out;
 }
 
+export interface LiveMediaInfo {
+  width: number;
+  height: number;
+  bitrate?: number;
+  codec?: string;
+  fps?: number;
+}
+
 interface LivePlayerProps {
   /** 上游直播流地址（直连优先，失败自动走代理；带 Referer/UA 直接走代理） */
   url: string;
@@ -64,6 +72,8 @@ interface LivePlayerProps {
   onNextChannel?: () => void;
   /** 音量放大（Web Audio 增益链）：默认关闭，关闭时完全不接入音频链路 */
   volumeBoost: boolean;
+  /** 实时播放媒体信息回调（分辨率 / 码率 / 编码 / 帧率） */
+  onMediaInfo?: (info: LiveMediaInfo | null) => void;
 }
 
 export function LivePlayer({
@@ -74,6 +84,7 @@ export function LivePlayer({
   onPrevChannel,
   onNextChannel,
   volumeBoost,
+  onMediaInfo,
 }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -99,6 +110,9 @@ export function LivePlayer({
   // 创建实例的 effect 不依赖 volumeBoost（换台才重建），起播回调靠这个 ref 读最新设置
   const volumeBoostSettingRef = useRef(volumeBoost);
   volumeBoostSettingRef.current = volumeBoost;
+  // 同理，onMediaInfo 通过 ref 持有，避免回调引用变化重建 Artplayer 实例
+  const onMediaInfoRef = useRef(onMediaInfo);
+  onMediaInfoRef.current = onMediaInfo;
 
   const ytTarget = url ? parseYouTubeLiveTarget(url) : null;
   const dashUnsupported = url ? isDashUrl(url) : false;
@@ -123,6 +137,7 @@ export function LivePlayer({
   useEffect(() => {
     if (!url) return;
     setResolution('');
+    onMediaInfoRef.current?.(null);
     if (ytTarget) {
       setShowPoster(false);
       setLoading(false);
@@ -147,6 +162,10 @@ export function LivePlayer({
     let nativeCleanup: (() => void) | null = null;
     /** 无扩展名流嗅探请求控制器（切台/销毁时中断，避免过期嗅探回调覆盖新频道） */
     let sniffController: AbortController | null = null;
+    /** 最近一次向父组件上报的媒体信息指纹，用于去重 */
+    let lastEmittedKey = '';
+    /** 供 HLS LEVEL_SWITCHED 在 art 创建后触发分辨率同步 */
+    let onResolutionSync: (() => void) | null = null;
     const effectiveReferrer = resolveLiveReferer(url, referrer);
     const mustProxy = Boolean(effectiveReferrer || userAgent);
     const proxiedEntry = proxyUrl(url, effectiveReferrer, userAgent);
@@ -263,6 +282,9 @@ export function LivePlayer({
           });
         }
         video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+        onResolutionSync?.();
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (disposed || destroyed) return;
@@ -476,9 +498,33 @@ export function LivePlayer({
     });
     artRef.current = art;
     const syncResolution = () => {
-      const badge = formatResolutionBadge(art.video?.videoHeight || 0);
-      if (badge) setResolution(badge);
+      const video = art.video as HTMLVideoElement | undefined;
+      const width = video?.videoWidth || 0;
+      const height = video?.videoHeight || 0;
+      const idx = hlsRef.current ? hlsRef.current.currentLevel : -1;
+      const lvl = idx >= 0 ? hlsRef.current?.levels?.[idx] : undefined;
+      const effectiveHeight = height || lvl?.height || 0;
+      const effectiveWidth = width || lvl?.width || 0;
+      if (effectiveHeight > 0) {
+        const badge = formatResolutionBadge(
+          effectiveWidth > 0 ? Math.min(effectiveWidth, effectiveHeight) : effectiveHeight
+        );
+        if (badge) setResolution(badge);
+        const info: LiveMediaInfo = {
+          width: effectiveWidth,
+          height: effectiveHeight,
+          ...(lvl?.bitrate ? { bitrate: lvl.bitrate } : {}),
+          ...(lvl?.videoCodec ? { codec: lvl.videoCodec } : {}),
+          ...(lvl?.frameRate ? { fps: lvl.frameRate } : {}),
+        };
+        const key = `${info.width}x${info.height}|${info.bitrate ?? ''}|${info.codec ?? ''}|${info.fps ?? ''}`;
+        if (key !== lastEmittedKey) {
+          lastEmittedKey = key;
+          onMediaInfoRef.current?.(info);
+        }
+      }
     };
+    onResolutionSync = syncResolution;
     art.on('video:loadedmetadata', () => {
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -519,6 +565,8 @@ export function LivePlayer({
 
     return () => {
       disposed = true;
+      onResolutionSync = null;
+      onMediaInfoRef.current?.(null);
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       cleanupEngines();

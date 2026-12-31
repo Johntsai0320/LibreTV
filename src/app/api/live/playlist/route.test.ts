@@ -98,7 +98,7 @@ describe('GET /api/live/playlist', () => {
   });
 
   it('缓存处于 stale 窗口（10~60 分钟）时立即返回旧数据并后台触发一次刷新', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
 
     let count = 0;
@@ -117,15 +117,16 @@ describe('GET /api/live/playlist', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // 推进 15 分钟：超过 10 分钟新鲜期，仍在 60 分钟 SWR 窗口内
-    vi.advanceTimersByTime(15 * 60 * 1000);
+    vi.setSystemTime(new Date('2026-01-01T00:15:00Z'));
     const staleResp = await (await GET(makeRequest(url))).json();
     expect(staleResp.channels[0].name).toBe('V1');
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
-    // 等待后台刷新写入缓存
-    await Promise.resolve();
-    const v2 = await (await GET(makeRequest(url))).json();
-    expect(v2.channels[0].name).toBe('V2');
+    // 等待后台刷新完成写入缓存（在途请求合并确保不会触发第 3 次抓取）
+    await vi.waitFor(async () => {
+      const v2 = await (await GET(makeRequest(url))).json();
+      expect(v2.channels[0].name).toBe('V2');
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

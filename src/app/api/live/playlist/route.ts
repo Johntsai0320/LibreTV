@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { checkLiveUrlAllowed } from '@/lib/ssrf';
 import { fetchUpstream } from '@/lib/fetch-utils';
-import { getLiveCache, setLiveCache } from '@/lib/live-cache';
+import { getLiveCacheEntry, setLiveCache } from '@/lib/live-cache';
 import { parseM3u } from '@/lib/m3u-parser';
 import { readTextWithLimit } from '@/lib/response-limit';
 import type { LivePlaylistResponse } from '@/lib/types';
@@ -11,7 +11,11 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const STALE_TTL_MS = 60 * 60 * 1000;
+const UPSTREAM_TIMEOUT_MS = 8000;
 const MAX_PLAYLIST_BYTES = 20 * 1024 * 1024;
+const zhCollator = new Intl.Collator('zh');
+const inflight = new Map<string, Promise<LivePlaylistResponse>>();
 
 function cacheKey(url: string): string {
   return `live:playlist:${url}`;
@@ -21,6 +25,47 @@ function extractPlaylistName(content: string): string | undefined {
   const m = content.match(/^#PLAYLIST:(.+)$/m);
   const name = m?.[1]?.trim();
   return name || undefined;
+}
+
+/** 拉取、解析并写入服务端缓存；非强制请求按 URL 合并在途 Promise，避免并发重复拉上游 */
+function fetchAndCachePlaylist(url: string, bypassInflight = false): Promise<LivePlaylistResponse> {
+  if (!bypassInflight) {
+    const existing = inflight.get(url);
+    if (existing) return existing;
+  }
+
+  const task = (async () => {
+    // allowPrivate：与直播流代理同一把尺子，LIVE_ALLOW_PRIVATE=1 时自建内网 IPTV 订阅才能拉通。
+    // 此前漏传该参数，fetchUpstream 的逐跳校验会回落到点播侧 checkUpstreamAllowed，
+    // 内网订阅源在第一跳即被判为「目标地址不在允许范围内」，导致直播源无法添加/启用。
+    const res = await fetchUpstream(url, {
+      timeoutMs: UPSTREAM_TIMEOUT_MS,
+      retries: 0,
+      allowPrivate: true,
+    });
+    if (!res.ok) {
+      throw new Error(`订阅地址请求失败: ${res.status}`);
+    }
+    const text = await readTextWithLimit(res, MAX_PLAYLIST_BYTES, '直播订阅列表');
+    const channels = parseM3u(text, url);
+    const groups = [...new Set(channels.map((c) => c.group).filter((g): g is string => Boolean(g)))].sort(
+      zhCollator.compare
+    );
+    const playlist: LivePlaylistResponse = { name: extractPlaylistName(text), channels, groups };
+    setLiveCache(cacheKey(url), playlist, CACHE_TTL_MS, text.length, STALE_TTL_MS);
+    return playlist;
+  })();
+
+  if (!bypassInflight) {
+    inflight.set(url, task);
+    task
+      .finally(() => {
+        if (inflight.get(url) === task) inflight.delete(url);
+      })
+      .catch(() => {});
+  }
+
+  return task;
 }
 
 /** 反序列化为 M3U 文本（订阅导出用） */
@@ -48,7 +93,7 @@ function toM3uText(playlist: LivePlaylistResponse): string {
 /**
  * 拉取并解析 M3U 直播订阅。
  * GET /api/live/playlist?url=<m3u>&force=1&format=json|m3u
- * - 服务端缓存 10 分钟，force=1 跳过缓存强制刷新；
+ * - 服务端缓存 10 分钟新鲜 / 60 分钟 SWR 兜底，force=1 跳过缓存与在途合并强制刷新；
  * - format=m3u 返回解析后的标准 M3U 文本（订阅导出）。
  */
 export async function GET(req: Request) {
@@ -66,28 +111,30 @@ export async function GET(req: Request) {
   if (!verdict.ok) return jsonError(verdict.reason, 403);
 
   // 直播专用缓存：数千频道的播放列表 JSON 不与豆瓣等热点数据共池（通用缓存超限会整体 clear）
-  let playlist: LivePlaylistResponse | undefined = force ? undefined : getLiveCache<LivePlaylistResponse>(cacheKey(url));
-  if (!playlist) {
-    let text: string;
-    try {
-      // allowPrivate：与直播流代理同一把尺子，LIVE_ALLOW_PRIVATE=1 时自建内网 IPTV 订阅才能拉通。
-      // 此前漏传该参数，fetchUpstream 的逐跳校验会回落到点播侧 checkUpstreamAllowed，
-      // 内网订阅源在第一跳即被判为「目标地址不在允许范围内」，导致直播源无法添加/启用。
-      const res = await fetchUpstream(url, { timeoutMs: 15000, retries: 1, allowPrivate: true });
-      if (!res.ok) {
-        return jsonError(`订阅地址请求失败: ${res.status}`, 502);
+  let playlist: LivePlaylistResponse;
+  if (!force) {
+    const cached = getLiveCacheEntry<LivePlaylistResponse>(cacheKey(url));
+    if (cached?.fresh) {
+      playlist = cached.value;
+    } else if (cached) {
+      playlist = cached.value;
+      // SWR：立即返回过期缓存，后台异步刷新（失败静默保留旧缓存）
+      void fetchAndCachePlaylist(url).catch(() => {});
+    } else {
+      try {
+        playlist = await fetchAndCachePlaylist(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '未知错误';
+        return jsonError(msg.startsWith('订阅地址请求失败:') ? msg : `订阅地址请求失败: ${msg}`, 502);
       }
-      text = await readTextWithLimit(res, MAX_PLAYLIST_BYTES, '直播订阅列表');
-    } catch (err) {
-      return jsonError(`订阅地址请求失败: ${err instanceof Error ? err.message : '未知错误'}`, 502);
     }
-
-    const channels = parseM3u(text, url);
-    const groups = [...new Set(channels.map((c) => c.group).filter((g): g is string => Boolean(g)))].sort(
-      (a, b) => a.localeCompare(b, 'zh')
-    );
-    playlist = { name: extractPlaylistName(text), channels, groups };
-    setLiveCache(cacheKey(url), playlist, CACHE_TTL_MS, text.length);
+  } else {
+    try {
+      playlist = await fetchAndCachePlaylist(url, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未知错误';
+      return jsonError(msg.startsWith('订阅地址请求失败:') ? msg : `订阅地址请求失败: ${msg}`, 502);
+    }
   }
 
   if (format === 'm3u') {

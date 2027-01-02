@@ -464,4 +464,105 @@ describe('POST /api/search', () => {
       vi.useRealTimers();
     }
   });
+
+  it('单源 (sourceUrl, wd) 缓存跨 sourceKey/sourceName 复用并重映射元数据，且不缓存失败源', async () => {
+    let okCalls = 0;
+    let failCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('persrc-ok.example.com')) {
+          okCalls += 1;
+          return new Response(
+            cmsList([
+              { vod_id: 1, vod_name: '单源缓存剧', type_name: '国产剧' },
+              { vod_id: 2, vod_name: '单源缓存剧', type_name: '福利视频' },
+            ]),
+            { headers: { 'content-type': 'application/json' } }
+          );
+        }
+        failCalls += 1;
+        return new Response('temporary outage', { status: 500 });
+      })
+    );
+
+    const r1 = await POST(
+      makeRequest({
+        wd: '单源缓存剧',
+        filterAdult: true,
+        sources: [
+          { key: 'k1', name: '别名一', url: 'https://persrc-ok.example.com/api.php' },
+          { key: 'f1', name: '故障源', url: 'https://persrc-fail.example.com/api.php' },
+        ],
+      })
+    );
+    const d1 = (await r1.json()) as SearchResponse;
+    expect(d1.list).toHaveLength(1);
+    expect(d1.list[0]).toMatchObject({ sourceKey: 'k1', sourceName: '别名一', vodId: '1' });
+    expect(d1.failures).toHaveLength(1);
+    expect(okCalls).toBe(1);
+    expect(failCalls).toBe(1);
+
+    // 不同 sourceKey / sourceName / filterAdult 命中同一 (sourceUrl, wd) 单源缓存，
+    // 故障源因未缓存而重新发起上游请求
+    const r2 = await POST(
+      makeRequest({
+        wd: '单源缓存剧',
+        filterAdult: false,
+        sources: [
+          { key: 'k2', name: '别名二', url: 'https://persrc-ok.example.com/api.php' },
+          { key: 'f1', name: '故障源', url: 'https://persrc-fail.example.com/api.php' },
+        ],
+      })
+    );
+    const d2 = (await r2.json()) as SearchResponse;
+    expect(d2.list).toHaveLength(2);
+    expect(d2.list.every((item) => item.sourceKey === 'k2' && item.sourceName === '别名二')).toBe(true);
+    expect(okCalls).toBe(1);
+    expect(failCalls).toBe(2);
+  });
+
+  it('并发相同 (sourceUrl, wd) 请求合并为单次上游调用', async () => {
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        calls += 1;
+        await gate;
+        return new Response(
+          cmsList([{ vod_id: 7, vod_name: '并发合并剧', type_name: '国产剧' }]),
+          { headers: { 'content-type': 'application/json' } }
+        );
+      })
+    );
+
+    const p1 = POST(
+      makeRequest({
+        wd: '并发合并剧',
+        sources: [{ key: 'c1', name: '源1', url: 'https://coalesce.example.com/api.php' }],
+      })
+    );
+    const p2 = POST(
+      makeRequest({
+        wd: '并发合并剧',
+        sources: [{ key: 'c2', name: '源2', url: 'https://coalesce.example.com/api.php' }],
+      })
+    );
+    // 等两个请求都进入 searchSource
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const d1 = (await r1.json()) as SearchResponse;
+    const d2 = (await r2.json()) as SearchResponse;
+    expect(calls).toBe(1);
+    expect(d1.list[0]).toMatchObject({ sourceKey: 'c1', sourceName: '源1', vodId: '7' });
+    expect(d2.list[0]).toMatchObject({ sourceKey: 'c2', sourceName: '源2', vodId: '7' });
+  });
 });
+

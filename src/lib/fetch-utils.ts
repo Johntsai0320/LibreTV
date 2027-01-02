@@ -65,6 +65,15 @@ function isAbortOrTimeout(value: unknown): boolean {
  *    所以把 cause 的 code + message 提上来，同时保留 cause 链不丢原始对象；
  * 3. 超时/主动中断原样抛出，别让调用方的 TimeoutError 判定落空。
  */
+export function isSSRFBlockedError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      (err as { code?: string }).code === 'ERR_SSRF_BLOCKED'
+  );
+}
+
 function normalizeSSRFError(err: unknown): never {
   const cause = (err as { cause?: unknown } | undefined)?.cause;
   if (
@@ -74,7 +83,9 @@ function normalizeSSRFError(err: unknown): never {
     (cause as { code?: string }).code === 'ERR_SSRF_BLOCKED'
   ) {
     const message = (cause as { message?: string }).message;
-    throw new Error(`连接目标被拒绝: ${message || '目标地址被拒绝'}`);
+    throw Object.assign(new Error(`连接目标被拒绝: ${message || '目标地址被拒绝'}`), {
+      code: 'ERR_SSRF_BLOCKED',
+    });
   }
 
   if (cause instanceof Error && !isAbortOrTimeout(cause) && !isAbortOrTimeout(err)) {
@@ -126,7 +137,9 @@ export async function fetchWithSafeRedirects(
         ? await checkLiveUrlAllowed(current)
         : await checkUpstreamAllowed(current);
       if (!verdict.ok) {
-        throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
+        throw Object.assign(new Error(`跳转目标被拒绝: ${verdict.reason}`), {
+          code: 'ERR_SSRF_BLOCKED',
+        });
       }
       if (controller.signal.aborted) {
         throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -196,8 +209,10 @@ export async function fetchUpstreamJson<T = unknown>(url: string, options: Fetch
   return data;
 }
 
-/** 内存 TTL 缓存（豆瓣推荐等热点数据） */
+/** 内存 LRU + TTL 缓存（豆瓣推荐等热点数据） */
+const MAX_CACHE_ENTRIES = 500;
 const cache = new Map<string, { value: unknown; expiresAt: number }>();
+const inflightCache = new Map<string, Promise<unknown>>();
 
 export function getCache<T>(key: string): T | undefined {
   const entry = cache.get(key);
@@ -206,17 +221,62 @@ export function getCache<T>(key: string): T | undefined {
     cache.delete(key);
     return undefined;
   }
+  // LRU: 命中时移至 Map 末尾，避免热点条目被优先淘汰
+  cache.delete(key);
+  cache.set(key, entry);
   return entry.value as T;
 }
 
 export function setCache(key: string, value: unknown, ttlMs: number): void {
-  if (cache.size > 500) {
-    // 简单防膨胀：超限时清掉最早过期的条目
+  cache.delete(key);
+  if (cache.size >= MAX_CACHE_ENTRIES) {
     const now = Date.now();
     for (const [k, v] of cache) {
       if (now > v.expiresAt) cache.delete(k);
     }
-    if (cache.size > 500) cache.clear();
+    while (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
   }
   cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+/**
+ * 缓存读取 + 在途请求合并（In-flight coalescing）：
+ * 多个并发调用命中同一 key 时共享同一个上游请求 Promise；
+ * 仅在 shouldCache(value) 为真时写入缓存，异常绝不缓存。
+ */
+export async function getOrFetchCached<T>(
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+  shouldCache?: (value: T) => boolean
+): Promise<T> {
+  const hit = getCache<T>(key);
+  if (hit !== undefined) return hit;
+
+  const existing = inflightCache.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+
+  const pending = loader()
+    .then((value) => {
+      if (!shouldCache || shouldCache(value)) {
+        setCache(key, value, ttlMs);
+      }
+      return value;
+    })
+    .finally(() => {
+      inflightCache.delete(key);
+    });
+
+  inflightCache.set(key, pending);
+  return pending;
+}
+
+/** 清空内存缓存与在途表（供单元测试使用） */
+export function clearCache(): void {
+  cache.clear();
+  inflightCache.clear();
 }

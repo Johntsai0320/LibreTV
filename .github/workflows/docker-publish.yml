@@ -16,6 +16,13 @@ on:
   push:
     branches:
       - 'main'
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+      - 'docs/**'
+      - 'src/**/*.test.ts'
+      - 'src/**/*.test.tsx'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -34,7 +41,7 @@ env:
   DOCKERHUB_IMAGE: docker.io/bestzwei/libretv
 
 jobs:
-  # 先跑类型检查与单测，避免把坏版本推成镜像
+  # 与镜像构建并行执行类型检查与单测，在 merge 阶段统一放行，避免串行拉长发布耗时
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -55,12 +62,11 @@ jobs:
             exit 1
           fi
 
-      - run: npm ci
+      - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
 
   build:
-    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -92,15 +98,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      # 按架构各推一个镜像层（无 tag，由 digest 标识），标签在 merge 阶段合并
+      # 按架构各推一个镜像层（无 tag，由 digest 标识），标签在 merge 阶段合并；
+      # 按平台隔离 GHA 缓存 scope，避免 amd64 与 arm64 互相覆盖缓存条目
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=buildx-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=buildx-${{ matrix.platform }}
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
 
       - name: 导出 digest
@@ -118,7 +125,7 @@ jobs:
           retention-days: 1
 
   merge:
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     env:
       # secrets 上下文不能直接用于 step 的 if（Unrecognized named-value），

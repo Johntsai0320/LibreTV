@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { checkLiveUrlAllowed, checkUpstreamAllowed, isValidProxyUrl } from '@/lib/ssrf';
-import { fetchUpstream } from '@/lib/fetch-utils';
+import { checkLiveUrlAllowed, isValidProxyUrl } from '@/lib/ssrf';
+import { fetchUpstream, isSSRFBlockedError } from '@/lib/fetch-utils';
 import { readTextWithLimit } from '@/lib/response-limit';
 import { describeParseStats, parseSubscriptionJson, parseSubscriptionPayload, withSkipped } from '@/lib/tvbox-parser';
 import type { SourceListPayload } from '@/lib/types';
@@ -28,9 +28,9 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: '无效的订阅地址' }, { status: 400 });
   }
 
-  const verdict = await checkUpstreamAllowed(target);
-  if (!verdict.ok) {
-    return NextResponse.json({ error: verdict.reason }, { status: 403 });
+  // 同步字面量 SSRF 校验；DNS 与重定向校验由 fetchUpstream 逐跳及连接层完成
+  if (!isValidProxyUrl(target)) {
+    return NextResponse.json({ error: '目标地址不在允许范围内（仅支持公网 http/https）' }, { status: 403 });
   }
 
   try {
@@ -81,7 +81,7 @@ export async function GET(req: Request) {
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : '订阅拉取失败' },
-      { status: 502 }
+      { status: isSSRFBlockedError(err) ? 403 : 502 }
     );
   }
 }

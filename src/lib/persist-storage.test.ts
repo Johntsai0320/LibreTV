@@ -298,3 +298,74 @@ describe('多标签配置持久化', () => {
     rehydrate.mockRestore();
   });
 });
+
+describe('persist-storage diffing & cache fast paths', () => {
+  it('相同原文跳过 JSON.parse，未变引用跳过 JSON.stringify，syncSnapshot/getItem/removeItem 正确失效缓存', async () => {
+    const target = new EventTarget();
+    const storage = makeStorage();
+    vi.stubGlobal('window', target);
+    vi.stubGlobal('document', { visibilityState: 'visible' });
+    vi.stubGlobal('localStorage', storage);
+    vi.resetModules();
+    const { createThrottledStorage, flushPendingPersist } = await import('./persist-storage');
+    const throttled = createThrottledStorage();
+    const setItemSpy = vi.spyOn(storage, 'setItem');
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+
+    const v2 = JSON.stringify({ version: 1, state: { sameObj: { a: 1 }, unchangedFlag: true, count: 2 } });
+    const v3 = JSON.stringify({ version: 1, state: { sameObj: { a: 1 }, unchangedFlag: true, count: 3 } });
+    throttled.syncSnapshot({ sameObj: { a: 1 }, unchangedFlag: true, count: 1 }, 1);
+    parseSpy.mockClear();
+    stringifySpy.mockClear();
+
+    // 1. v2: unchangedFlag 命中 Object.is 不 stringify；sameObj 因 JSON.parse 为新引用，prev/next 各 stringify 1 次（共 2 次），count 变 2 次
+    throttled.setItem(KEY, v2);
+    expect(stringifySpy).not.toHaveBeenCalledWith(true);
+    expect(stringifySpy).toHaveBeenCalledTimes(4);
+
+    // 2. v3: sameObj 命中 previousJsonByKey（仅 stringify 新值 1 次），count 已缓存仅 stringify 新值 1 次，unchangedFlag 0 次
+    stringifySpy.mockClear();
+    throttled.setItem(KEY, v3);
+    expect(stringifySpy).not.toHaveBeenCalledWith(true);
+    expect(stringifySpy).toHaveBeenCalledTimes(2);
+
+    // 3. 完全相同原文直接返回，跳过 JSON.parse
+    parseSpy.mockClear();
+    throttled.setItem(KEY, v3);
+    expect(parseSpy).not.toHaveBeenCalled();
+
+    // 4. 刷盘确认写入一次
+    flushPendingPersist();
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    // 5. syncSnapshot 失效 lastRawValue 与 per-key 缓存，再次传入相同原文会重新 parse 比较
+    throttled.syncSnapshot({ sameObj: { a: 1 }, unchangedFlag: true, count: 99 }, 1);
+    parseSpy.mockClear();
+    throttled.setItem(KEY, v3);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    flushPendingPersist();
+    expect(JSON.parse(disk.get(KEY)!).state.count).toBe(3);
+
+    // 6. getItem 失效缓存
+    parseSpy.mockClear();
+    throttled.getItem(KEY);
+    parseSpy.mockClear();
+    throttled.setItem(KEY, v3);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+
+    // 7. removeItem 失效缓存并清空磁盘
+    throttled.removeItem(KEY);
+    expect(disk.has(KEY)).toBe(false);
+    parseSpy.mockClear();
+    throttled.setItem(KEY, v3);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    flushPendingPersist();
+    expect(disk.has(KEY)).toBe(true);
+
+    parseSpy.mockRestore();
+    stringifySpy.mockRestore();
+    setItemSpy.mockRestore();
+  });
+});
+

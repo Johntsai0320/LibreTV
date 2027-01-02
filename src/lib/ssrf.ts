@@ -56,6 +56,59 @@ export function isValidProxyUrl(urlString: string): boolean {
   }
 }
 
+/** DNS 缓存 TTL 与容量上限（仅缓存不含私有/保留地址的成功解析结果） */
+const DNS_CACHE_TTL_MS = 20_000;
+const DNS_CACHE_MAX = 512;
+
+interface DnsCacheEntry {
+  addresses: LookupAddress[];
+  expiresAt: number;
+}
+
+const promisesDnsCache = new Map<string, DnsCacheEntry>();
+const promisesDnsInflight = new Map<string, Promise<LookupAddress[]>>();
+const safeDnsCache = new Map<string, DnsCacheEntry>();
+const safeDnsInflight = new Map<string, Promise<LookupAddress[]>>();
+
+function getCachedDns(cache: Map<string, DnsCacheEntry>, key: string): LookupAddress[] | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  // LRU: 命中移至末尾
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.addresses;
+}
+
+function setCachedDns(cache: Map<string, DnsCacheEntry>, key: string, addresses: LookupAddress[]): void {
+  // 绝不缓存包含私有/保留地址的解析结果，防止状态陈旧或跨策略污染
+  if (addresses.length === 0 || addresses.some((item) => isPrivateIP(item.address))) return;
+  cache.delete(key);
+  if (cache.size >= DNS_CACHE_MAX) {
+    const now = Date.now();
+    for (const [k, v] of cache) {
+      if (now > v.expiresAt) cache.delete(k);
+    }
+    while (cache.size >= DNS_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, { addresses, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+}
+
+/** 清空 SSRF DNS 缓存（供单元测试使用） */
+export function clearDnsCache(): void {
+  promisesDnsCache.clear();
+  promisesDnsInflight.clear();
+  safeDnsCache.clear();
+  safeDnsInflight.clear();
+}
+
 /** DNS 解析后校验目标主机名是否解析到内网/保留地址 */
 export async function isBlockedByDNS(urlString: string): Promise<boolean> {
   try {
@@ -63,7 +116,25 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
       return isPrivateIP(hostname);
     }
-    const result = await dns.lookup(hostname, { all: true });
+    const cacheKey = hostname.toLowerCase();
+    const cached = getCachedDns(promisesDnsCache, cacheKey);
+    if (cached) {
+      return cached.some((r) => isPrivateIP(r.address));
+    }
+    let pending = promisesDnsInflight.get(cacheKey);
+    if (!pending) {
+      pending = dns
+        .lookup(hostname, { all: true })
+        .then((result) => {
+          setCachedDns(promisesDnsCache, cacheKey, result);
+          return result;
+        })
+        .finally(() => {
+          promisesDnsInflight.delete(cacheKey);
+        });
+      promisesDnsInflight.set(cacheKey, pending);
+    }
+    const result = await pending;
     return result.some((r) => isPrivateIP(r.address));
   } catch {
     return false; // 解析失败不阻断，交给后续请求处理
@@ -121,18 +192,69 @@ export interface SSRFProtectionContext {
 
 const ssrfStorage = new AsyncLocalStorage<SSRFProtectionContext>();
 
+export interface SSRFAgentOptions {
+  allowPrivate?: boolean;
+  keepAliveTimeout?: number;
+  keepAliveMaxTimeout?: number;
+  connections?: number;
+  pipelining?: number;
+}
+
+function lookupValidatedAddresses(
+  cleanHost: string,
+  hints: number | undefined
+): Promise<LookupAddress[]> {
+  const cacheKey = `${cleanHost.toLowerCase()}|${typeof hints === 'number' ? hints : ''}`;
+  const cached = getCachedDns(safeDnsCache, cacheKey);
+  if (cached) return Promise.resolve(cached);
+
+  const inflight = safeDnsInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const pending = new Promise<LookupAddress[]>((resolve, reject) => {
+    callbackLookup(
+      cleanHost,
+      {
+        all: true,
+        ...(typeof hints === 'number' ? { hints } : {}),
+      },
+      (err, addresses) => {
+        if (err) return reject(err);
+        const list = Array.isArray(addresses) ? addresses : [];
+        if (list.length === 0) {
+          return reject(new Error(`未找到主机地址: ${cleanHost}`));
+        }
+        setCachedDns(safeDnsCache, cacheKey, list);
+        resolve(list);
+      }
+    );
+  }).finally(() => {
+    safeDnsInflight.delete(cacheKey);
+  });
+
+  safeDnsInflight.set(cacheKey, pending);
+  return pending;
+}
+
 /**
  * 创建受连接级 SSRF / DNS Rebinding 防护的专用 undici Agent。
  *
  * 核心机制（解决 #941）：
- * 1. 独立 Dispatcher：避免复用全局或其他作用域的连接池，杜绝通过已有的 keep-alive socket 绕过连接层校验；
+ * 1. 独立 Dispatcher：strict 与 livePrivate 各自维护独立连接池，杜绝跨权限复用 socket；
  * 2. 连接前检查：拦截目标为字面量私网 IP 及黑名单主机名（如 127.0.0.1、localhost）；
- * 3. 连接时 DNS 校验：通过 safeLookup（使用标准 callback 签名的 node:dns 接口）解析域名，
- *    只要解析结果包含任何私网/保留 IP，立即抛出 ERR_SSRF_BLOCKED 中断连接，杜绝 DNS Rebinding TOCTOU 绕过；
- * 4. 禁用连接保活：使用完毕即释放连接，不留复用窗口。
+ * 3. 连接时 DNS 校验：通过 safeLookup（使用标准 callback 签名的 node:dns 接口 + 20s 校验缓存）
+ *    解析域名，只要解析结果包含任何私网/保留 IP，立即抛出 ERR_SSRF_BLOCKED 中断 TCP 建连，
+ *    杜绝 DNS Rebinding TOCTOU 绕过；
+ * 4. 仅复用已通过连接级校验的 keep-alive socket。
  */
-export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent {
-  const { allowPrivate = false } = options;
+export function createSSRFAgent(options: SSRFAgentOptions = {}): Agent {
+  const {
+    allowPrivate = false,
+    keepAliveTimeout = 1,
+    keepAliveMaxTimeout = 1,
+    connections,
+    pipelining = 0,
+  } = options;
 
   function safeLookup(
     hostname: string,
@@ -152,18 +274,8 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
         ? (opts as { all?: boolean; hints?: number; family?: number })
         : {};
 
-    callbackLookup(
-      cleanHost,
-      {
-        all: true,
-        ...(typeof reqOpts.hints === 'number' ? { hints: reqOpts.hints } : {}),
-      },
-      (err, addresses) => {
-        if (err) return cb(err, '');
-        const list = Array.isArray(addresses) ? addresses : [];
-        if (list.length === 0) {
-          return cb(new Error(`未找到主机地址: ${hostname}`), '');
-        }
+    lookupValidatedAddresses(cleanHost, reqOpts.hints).then(
+      (list) => {
         if (!allowPrivate) {
           for (const item of list) {
             if (isPrivateIP(item.address)) {
@@ -184,6 +296,13 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
               : undefined) ?? list[0];
           cb(null, picked.address, picked.family);
         }
+      },
+      (err: unknown) => {
+        const lookupErr =
+          err instanceof Error
+            ? (err as NodeJS.ErrnoException)
+            : (new Error(String(err)) as NodeJS.ErrnoException);
+        cb(lookupErr, '');
       }
     );
   }
@@ -215,10 +334,35 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
 
   return new Agent({
     connect: ssrfConnect,
-    pipelining: 0,
-    keepAliveTimeout: 1,
-    keepAliveMaxTimeout: 1,
+    pipelining,
+    ...(connections !== undefined ? { connections } : {}),
+    keepAliveTimeout,
+    keepAliveMaxTimeout,
   });
+}
+
+let ssrfStrictAgent: Agent | undefined;
+let ssrfLivePrivateAgent: Agent | undefined;
+
+function getSSRFAgent(allowPrivate: boolean): Agent {
+  if (allowPrivate) {
+    ssrfLivePrivateAgent ??= createSSRFAgent({
+      allowPrivate: true,
+      keepAliveTimeout: 30_000,
+      keepAliveMaxTimeout: 30_000,
+      connections: 16,
+      pipelining: 1,
+    });
+    return ssrfLivePrivateAgent;
+  }
+  ssrfStrictAgent ??= createSSRFAgent({
+    allowPrivate: false,
+    keepAliveTimeout: 30_000,
+    keepAliveMaxTimeout: 30_000,
+    connections: 16,
+    pipelining: 1,
+  });
+  return ssrfStrictAgent;
 }
 
 const GLOBAL_FETCH_WRAPPED = Symbol.for('libretv.ssrf.fetch.wrapped');
@@ -255,22 +399,15 @@ export function installFetchSSRFProtection(): void {
       return originalFetch(input, init);
     }
 
-    // 在受保护作用域内，如果未提供专属 dispatcher，自动注入安全专用的 Agent
-    const agent = createSSRFAgent({ allowPrivate: ctx.allowPrivate });
-    try {
-      // input/init 走 undici 自己的重载签名：DOM 的 Request 类型与 undici 的
-      // Request 类型在 duplex 上要求不同，直接传会报类型不兼容，这里只是同族对象互转
-      const res = await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
-        ...(init as object),
-        dispatcher: agent,
-      });
-      // 收到响应后优雅计划关闭 Agent，避免连接池跨请求保留
-      agent.close().catch(() => {});
-      return res as unknown as Response;
-    } catch (err) {
-      agent.destroy().catch(() => {});
-      throw err;
-    }
+    // 复用模块级隔离连接池（strict / livePrivate 严格分离），避免每次请求重建 Agent 与 TCP/TLS 握手
+    const agent = getSSRFAgent(Boolean(ctx.allowPrivate));
+    // input/init 走 undici 自己的重载签名：DOM 的 Request 类型与 undici 的
+    // Request 类型在 duplex 上要求不同，直接传会报类型不兼容，这里只是同族对象互转
+    const res = await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
+      ...(init as object),
+      dispatcher: agent,
+    });
+    return res as unknown as Response;
   };
 }
 

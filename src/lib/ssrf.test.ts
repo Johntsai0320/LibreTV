@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
-import { isPrivateIP, isValidProxyUrl, runWithSSRFProtection } from './ssrf';
+import dns from 'node:dns/promises';
+import {
+  clearDnsCache,
+  isBlockedByDNS,
+  isPrivateIP,
+  isValidProxyUrl,
+  runWithSSRFProtection,
+} from './ssrf';
 
 describe('isPrivateIP', () => {
   it.each([
@@ -225,3 +232,86 @@ describe('DNS Rebinding & Connection SSRF Protection (#941)', () => {
     }
   });
 });
+
+describe('SSRF DNS cache & keep-alive pool safety', () => {
+  afterEach(() => {
+    clearDnsCache();
+    vi.restoreAllMocks();
+  });
+
+  it('公网域名 DNS 校验结果缓存 20s，且并发查询合并为单次 lookup', async () => {
+    clearDnsCache();
+    let resolveLookup!: (value: Array<{ address: string; family: number }>) => void;
+    const spy = vi.spyOn(dns, 'lookup').mockImplementation(
+      () =>
+        new Promise<Array<{ address: string; family: number }>>((resolve) => {
+          resolveLookup = resolve;
+        }) as unknown as ReturnType<typeof dns.lookup>
+    );
+
+    const p1 = isBlockedByDNS('https://cache-hit.example.com/a');
+    const p2 = isBlockedByDNS('https://CACHE-HIT.example.com/b');
+    resolveLookup([{ address: '93.184.216.34', family: 4 }]);
+    expect(await Promise.all([p1, p2])).toEqual([false, false]);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 命中缓存不再触发第二次 DNS 查询
+    expect(await isBlockedByDNS('https://cache-hit.example.com/c')).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 清空缓存后重新查询
+    clearDnsCache();
+    spy.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+    expect(await isBlockedByDNS('https://cache-hit.example.com/d')).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('私网 IP 解析结果绝不缓存，防止策略污染或 DNS 变更后状态陈旧', async () => {
+    clearDnsCache();
+    const spy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never)
+      .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+
+    expect(await isBlockedByDNS('https://rebind.example.com/1')).toBe(true);
+    expect(await isBlockedByDNS('https://rebind.example.com/2')).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('keep-alive 池在允许内网时复用同一 TCP 连接，并在 strict 作用域下严格隔离', async () => {
+    let connections = 0;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { Connection: 'keep-alive' });
+      res.end('ok');
+    });
+    server.on('connection', () => {
+      connections += 1;
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('意外的地址');
+    const url = `http://127.0.0.1:${addr.port}/ping`;
+
+    try {
+      await runWithSSRFProtection({ allowPrivate: true }, async () => {
+        for (let i = 0; i < 3; i++) {
+          const r = await fetch(url);
+          expect(await r.text()).toBe('ok');
+          // Wait one tick so undici returns the finished socket to the idle pool before the next request.
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+      });
+      expect(connections).toBe(1);
+
+      await expect(
+        runWithSSRFProtection({ allowPrivate: false }, async () => {
+          await fetch(url);
+        })
+      ).rejects.toThrow();
+    } finally {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  });
+});
+

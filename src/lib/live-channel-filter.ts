@@ -88,18 +88,23 @@ export function compileLiveQuery(rawKeyword: string): CompiledLiveQuery | undefi
   return normalizeLiveAst(ast);
 }
 
-export function matchesCompiledKeyword(
-  channel: KeywordMatchable,
-  compiled: CompiledLiveQuery | undefined
-): boolean {
-  if (!compiled) return true;
+const zhCollator = new Intl.Collator('zh');
+
+export function buildChannelSearchText(channel: KeywordMatchable): string {
   const nName = normalizeForSearch(channel.name);
   const nTvgId = channel.tvgId ? normalizeForSearch(channel.tvgId) : '';
   const nGroup = channel.group ? normalizeForSearch(channel.group) : '';
-  return evaluateSearchAst(
-    compiled,
-    (term) => nName.includes(term) || nTvgId.includes(term) || nGroup.includes(term)
-  );
+  return `${nName}\0${nTvgId}\0${nGroup}`;
+}
+
+export function matchesCompiledKeyword(
+  channel: KeywordMatchable,
+  compiled: CompiledLiveQuery | undefined,
+  precomputedSearchText?: string
+): boolean {
+  if (!compiled) return true;
+  const searchText = precomputedSearchText ?? buildChannelSearchText(channel);
+  return evaluateSearchAst(compiled, (term) => searchText.includes(term));
 }
 
 /** 关键字匹配台名 / tvg-id / 分组名（支持分隔符归一化、简繁通用与布尔逻辑）；空关键字恒匹配 */
@@ -149,13 +154,13 @@ export function sortChannels<T extends KeywordMatchable & { url: string }>(
   const out = [...list];
   switch (mode) {
     case 'name':
-      out.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+      out.sort((a, b) => zhCollator.compare(a.name, b.name));
       break;
     case 'group':
       out.sort(
         (a, b) =>
-          (a.group ?? '').localeCompare(b.group ?? '', 'zh') ||
-          a.name.localeCompare(b.name, 'zh')
+          zhCollator.compare(a.group ?? '', b.group ?? '') ||
+          zhCollator.compare(a.name, b.name)
       );
       break;
     case 'probe': {

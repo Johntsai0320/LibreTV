@@ -52,9 +52,11 @@ jobs:
       - run: npm ci --no-audit --no-fund
 
       - name: Typecheck
+        if: matrix.node-version == '22'
         run: npm run typecheck
 
       - name: Lint
+        if: matrix.node-version == '22'
         run: npm run lint
 
       - name: Unit tests

@@ -17,9 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
   ),
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
-import { SwitchSourceModal } from '@/components/switch-source';
-import { SkipMarkPanel } from '@/components/skip-mark-panel';
-import { TvCastBar, TvCastModal } from '@/components/tv-cast-modal';
+import { TvCastBar } from '@/components/tv-cast-modal';
 import { useTvCast } from '@/components/use-tv-cast';
 import { type CastMediaTarget } from '@/lib/tv-cast';
 import {
@@ -33,7 +31,7 @@ import {
 import { Dropdown, type DropdownOption } from '@/components/dropdown';
 import type { PlayerSkipApi } from '@/components/player-shell';
 import { useToast } from '@/components/toast';
-import { enqueueDownload } from '@/components/download-manager';
+import { enqueueDownload } from '@/components/download-events';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
@@ -51,6 +49,19 @@ import {
 import { formatRemarks } from '@/lib/remarks';
 import { cn, formatDuration, formatTime } from '@/lib/utils';
 
+const SwitchSourceModal = dynamic(
+  () => import('@/components/switch-source').then((m) => m.SwitchSourceModal),
+  { ssr: false }
+);
+const SkipMarkPanel = dynamic(
+  () => import('@/components/skip-mark-panel').then((m) => m.SkipMarkPanel),
+  { ssr: false }
+);
+const TvCastModal = dynamic(
+  () => import('@/components/tv-cast-modal').then((m) => m.TvCastModal),
+  { ssr: false }
+);
+
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
  * 状态全部由 URL 驱动：/watch?source=xx&id=..&index=..&title=..
@@ -67,7 +78,15 @@ export default function WatchPage() {
 function WatchContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const store = useAppStore();
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const envSources = useAppStore((s) => s.envSources);
+  const adFilter = useAppStore((s) => s.adFilter);
+  const autoplayNext = useAppStore((s) => s.autoplayNext);
+  const autoSkipSegments = useAppStore((s) => s.autoSkipSegments);
+  const autoSkipOpeningSeconds = useAppStore((s) => s.autoSkipOpeningSeconds);
+  const volumeBoost = useAppStore((s) => s.volumeBoost);
+  const miniProgressBar = useAppStore((s) => s.miniProgressBar);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const { verified } = useAuth();
   const { toast } = useToast();
 
@@ -119,7 +138,7 @@ function WatchContent() {
     };
   }, [skipPanelOpen]);
 
-  const source = resolveSource(store, sourceKey, {
+  const source = resolveSource({ customAPIs, envSources }, sourceKey, {
     url: searchParams.get('sourceUrl') || undefined,
     detail: searchParams.get('detail') || undefined,
   });
@@ -181,7 +200,7 @@ function WatchContent() {
     () => skipMarkKey(videoTitle, skipMarkFallback),
     [videoTitle, skipMarkFallback]
   );
-  const skipMark = store.skipMarks[markKey];
+  const skipMark = useAppStore((s) => s.skipMarks[markKey]);
   const markedCount = skipMark?.segments.length ?? 0;
 
   const favVodId = vodId || currentUrl;
@@ -274,10 +293,10 @@ function WatchContent() {
 
   const handleEnded = useCallback(() => {
     if (vodId) clearProgress(sourceKey, vodId, currentIndex).catch(() => {});
-    if (store.autoplayNext && currentIndex < episodes.length - 1) {
+    if (autoplayNext && currentIndex < episodes.length - 1) {
       autoNextTimer.current = setTimeout(() => goEpisode(currentIndex + 1), 800);
     }
-  }, [store.autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId]);
+  }, [autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId]);
 
   // 快捷键（Shift+I/O/S/E）记录片段：校验后写入
   const handleRecordSegment = useCallback(
@@ -414,13 +433,13 @@ function WatchContent() {
                 <PlayerShell
                   url={currentUrl}
                   title={videoTitle}
-                  adFilter={store.adFilter}
-                  autoplayNext={store.autoplayNext}
+                  adFilter={adFilter}
+                  autoplayNext={autoplayNext}
                   skipMark={skipMark}
-                  autoSkipSegments={store.autoSkipSegments}
-                  autoSkipOpeningSeconds={store.autoSkipOpeningSeconds}
-                  volumeBoost={store.volumeBoost}
-                  miniProgressBar={store.miniProgressBar}
+                  autoSkipSegments={autoSkipSegments}
+                  autoSkipOpeningSeconds={autoSkipOpeningSeconds}
+                  volumeBoost={volumeBoost}
+                  miniProgressBar={miniProgressBar}
                   pendingStart={pendingStart}
                   onPendingStart={setPendingStart}
                   onPlayerApi={(api) => { playerApiRef.current = api; }}
@@ -511,41 +530,43 @@ function WatchContent() {
                 <div className="flex items-center gap-1.5 text-xs text-muted">
                   <span>跳过开头</span>
                   <OpeningSkipDropdown
-                    value={store.autoSkipOpeningSeconds}
-                    onChange={(seconds) => store.updateSettings({ autoSkipOpeningSeconds: seconds })}
+                    value={autoSkipOpeningSeconds}
+                    onChange={(seconds) => updateSettings({ autoSkipOpeningSeconds: seconds })}
                   />
                 </div>
                 <label className="flex items-center gap-1.5 text-xs text-muted cursor-pointer">
                   <input
                     type="checkbox"
                     className="h-3.5 w-3.5 accent-[#2563eb]"
-                    checked={store.autoplayNext}
-                    onChange={(e) => store.updateSettings({ autoplayNext: e.target.checked })}
+                    checked={autoplayNext}
+                    onChange={(e) => updateSettings({ autoplayNext: e.target.checked })}
                   />
                   自动连播
                 </label>
               </div>
             </div>
 
-            <SkipMarkPanel
-              open={skipPanelOpen}
-              onClose={() => setSkipPanelOpen(false)}
-              markKey={markKey}
-              pendingStart={pendingStart}
-              onPendingStart={setPendingStart}
-              mobileMaxHeight={sheetMaxHeight}
-              getPlayerClock={() => {
-                const api = playerApiRef.current;
-                if (!api) return null;
-                return {
-                  currentTime: api.getCurrentTime(),
-                  duration: api.getDuration(),
-                  seek: (s) => api.seek(s),
-                  pause: () => api.pause(),
-                  isPaused: () => api.isPaused(),
-                };
-              }}
-            />
+            {skipPanelOpen && (
+              <SkipMarkPanel
+                open={skipPanelOpen}
+                onClose={() => setSkipPanelOpen(false)}
+                markKey={markKey}
+                pendingStart={pendingStart}
+                onPendingStart={setPendingStart}
+                mobileMaxHeight={sheetMaxHeight}
+                getPlayerClock={() => {
+                  const api = playerApiRef.current;
+                  if (!api) return null;
+                  return {
+                    currentTime: api.getCurrentTime(),
+                    duration: api.getDuration(),
+                    seek: (s) => api.seek(s),
+                    pause: () => api.pause(),
+                    isPaused: () => api.isPaused(),
+                  };
+                }}
+              />
+            )}
           </div>
 
           {/* 剧集侧栏 */}

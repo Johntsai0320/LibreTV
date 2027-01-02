@@ -17,6 +17,7 @@ import { Dropdown } from './dropdown';
 import { useAppStore } from '@/lib/store';
 import { qualityLabel } from '@/lib/quality';
 import {
+  buildChannelSearchText,
   compileLiveQuery,
   isSlowSource,
   matchesAlive,
@@ -191,6 +192,10 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
 
   const favSet = useMemo(() => new Set(liveFavorites), [liveFavorites]);
   const recentOrder = useMemo(() => new Map(liveRecent.map((r, i) => [r.url, i] as const)), [liveRecent]);
+  const searchTextByChannel = useMemo(
+    () => new Map(channels.map((c) => [c, buildChannelSearchText(c)] as const)),
+    [channels]
+  );
   const compiledKeyword = useMemo(() => compileLiveQuery(debouncedKeyword), [debouncedKeyword]);
 
   // 先做视图/分组/搜索/排序（不含可用性筛选）：可用性计数必须基于这份列表，
@@ -211,10 +216,10 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
       list = list.filter((c) => c.group === group);
     }
     if (compiledKeyword) {
-      list = list.filter((c) => matchesCompiledKeyword(c, compiledKeyword));
+      list = list.filter((c) => matchesCompiledKeyword(c, compiledKeyword, searchTextByChannel.get(c)));
     }
     return sortChannels(list, sortMode, { recentOrder, probeOf: (url) => probeResults.get(url) });
-  }, [channels, favSet, liveRecent, view, group, compiledKeyword, sortMode, recentOrder, probeResults]);
+  }, [channels, favSet, liveRecent, view, group, compiledKeyword, searchTextByChannel, sortMode, recentOrder, probeResults]);
 
   const filtered = useMemo(
     () =>

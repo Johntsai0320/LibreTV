@@ -164,10 +164,31 @@ const ADULT_KEYWORDS = [
   '网红主播', '色情片', '同性片', '福利视频', '无码高清', '有码高清', '91视频', '自拍偷拍', 'mini传媒', '福利片',
 ];
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const ADULT_KEYWORDS_RE = new RegExp(
+  [...new Set(ADULT_KEYWORDS)].map(escapeRegExp).join('|')
+);
+const ADULT_CACHE_MAX = 512;
+const adultContentCache = new Map<string, boolean>();
+
 export function isAdultContent(typeName: string | undefined): boolean {
   if (!typeName) return false;
-  const simplified = toSimplified(typeName);
-  return ADULT_KEYWORDS.some((k) => typeName.includes(k) || simplified.includes(k));
+  const cached = adultContentCache.get(typeName);
+  if (cached !== undefined) {
+    adultContentCache.delete(typeName);
+    adultContentCache.set(typeName, cached);
+    return cached;
+  }
+  const hit = ADULT_KEYWORDS_RE.test(typeName) || ADULT_KEYWORDS_RE.test(toSimplified(typeName));
+  if (adultContentCache.size >= ADULT_CACHE_MAX) {
+    const oldest = adultContentCache.keys().next().value;
+    if (oldest !== undefined) adultContentCache.delete(oldest);
+  }
+  adultContentCache.set(typeName, hit);
+  return hit;
 }
 
 export function filterAdultResults<T extends { typeName?: string }>(items: T[], enabled: boolean): T[] {
@@ -241,21 +262,34 @@ function includesKeyword(title: string, keyword: string): boolean {
 interface PreparedQuery {
   normalized: string;
   season?: { base: string; season: number; explicit: boolean };
+  baseQuery?: Pick<PreparedQuery, 'normalized' | 'tokens'>;
   tokens: string[];
 }
 
 function prepareQuery(wd: string): PreparedQuery | undefined {
   const normalized = normalizeTitle(wd);
   if (!normalized) return undefined;
+  // 查询侧允许「庆余年2」这种无空格写法
+  const season = parseSeasonSuffix(wd, false, false);
+  let baseQuery: Pick<PreparedQuery, 'normalized' | 'tokens'> | undefined;
+  if (season) {
+    const baseNormalized = normalizeTitle(season.base);
+    if (baseNormalized) {
+      baseQuery = {
+        normalized: baseNormalized,
+        tokens: season.base.trim().split(/\s+/).map(normalizeTitle).filter(Boolean),
+      };
+    }
+  }
   return {
     normalized,
-    // 查询侧允许「庆余年2」这种无空格写法
-    season: parseSeasonSuffix(wd, false, false),
+    season,
+    baseQuery,
     tokens: wd.trim().split(/\s+/).map(normalizeTitle).filter(Boolean),
   };
 }
 
-function matchesPrepared(nName: string, query: PreparedQuery): boolean {
+function matchesPrepared(nName: string, query: Pick<PreparedQuery, 'normalized' | 'tokens'>): boolean {
   if (includesKeyword(nName, query.normalized)) return true;
   return query.tokens.length > 1 && query.tokens.every((token) => includesKeyword(nName, token));
 }
@@ -268,8 +302,7 @@ function isRelevantPrepared(
   if (query.season && titleSeason) {
     if (query.season.season !== titleSeason.season) return false;
     if (query.season.explicit || titleSeason.explicit) {
-      const baseQuery = prepareQuery(query.season.base);
-      if (baseQuery) return matchesPrepared(normalizeTitle(titleSeason.base), baseQuery);
+      if (query.baseQuery) return matchesPrepared(normalizeTitle(titleSeason.base), query.baseQuery);
     }
   }
   return matchesPrepared(nName, query);

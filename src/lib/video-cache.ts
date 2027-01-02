@@ -84,6 +84,20 @@ export function buildSegmentCacheKey(segmentUrl: string): string {
   }
 }
 
+let cachedStoreRef: CacheStorage | undefined;
+let openCachePromise: Promise<Cache> | undefined;
+
+function openVideoCache(store: CacheStorage): Promise<Cache> {
+  if (cachedStoreRef !== store || !openCachePromise) {
+    cachedStoreRef = store;
+    openCachePromise = store.open(VIDEO_CACHE_NAME).catch((err) => {
+      if (cachedStoreRef === store) openCachePromise = undefined;
+      throw err;
+    });
+  }
+  return openCachePromise;
+}
+
 function cacheStore(): CacheStorage | undefined {
   return typeof caches !== 'undefined' ? caches : undefined;
 }
@@ -99,7 +113,7 @@ export async function hasCachedSegment(key: string): Promise<boolean> {
   const store = cacheStore();
   if (!store) return false;
   try {
-    const cache = await store.open(VIDEO_CACHE_NAME);
+    const cache = await openVideoCache(store);
     const hit = await cache.match(key);
     return !!hit;
   } catch {
@@ -117,11 +131,10 @@ export async function readCachedSegment(key: string): Promise<CachedFragment | n
   const store = cacheStore();
   if (!store) return null;
   try {
-    const cache = await store.open(VIDEO_CACHE_NAME);
+    const cache = await openVideoCache(store);
     const hit = await cache.match(key);
     if (!hit) return null;
-    const data = await hit.arrayBuffer();
-    const meta = await db.segmentMeta.get(key);
+    const [data, meta] = await Promise.all([hit.arrayBuffer(), db.segmentMeta.get(key)]);
     return { data, costMs: meta?.costMs ?? 150 };
   } catch {
     return null;
@@ -141,7 +154,7 @@ export async function putCachedSegmentResilient(
   const bytes = buffer.byteLength;
   const put = async (): Promise<CachePutResult> => {
     try {
-      const cache = await store.open(VIDEO_CACHE_NAME);
+      const cache = await openVideoCache(store);
       const headers = new Headers({ 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes) });
       await cache.put(key, new Response(buffer.slice(0), { headers }));
       await db.segmentMeta.put({
@@ -168,22 +181,16 @@ export async function putCachedSegmentResilient(
  * 两轮 LRU 淘汰：
  * ① 按剧集分组，组内按 lastAccess 升序淘汰到单集上限以内；
  * ② 全局按 lastAccess 升序淘汰到总量上限以内。
- * 返回删除的分片数。Cache 条目与元数据并行删除，孤儿元数据顺带清理。
+ * 返回删除的分片数。单次查询元数据并并行删除 Cache 条目与元数据。
  */
 export async function enforceQuota(settings?: CacheSettings): Promise<number> {
   const conf = settings ?? loadCacheSettings();
   const store = cacheStore();
   if (!store) return 0;
   try {
-    const cache = await store.open(VIDEO_CACHE_NAME);
+    const cache = await openVideoCache(store);
     const metas = await db.segmentMeta.toArray();
-    let removed = 0;
-
-    const remove = async (key: string) => {
-      await cache.delete(key);
-      await db.segmentMeta.delete(key);
-      removed += 1;
-    };
+    const evictedKeys = new Set<string>();
 
     // ① 单集上限
     const byEpisode = new Map<string, typeof metas>();
@@ -199,21 +206,29 @@ export async function enforceQuota(settings?: CacheSettings): Promise<number> {
       for (const m of sorted) {
         if (bytes <= conf.maxBytesPerEpisode) break;
         bytes -= m.bytes;
-        await remove(m.key);
+        evictedKeys.add(m.key);
       }
     }
 
-    // ② 全局上限
-    let total = (await db.segmentMeta.toArray()).reduce((sum, m) => sum + m.bytes, 0);
+    // ② 全局上限（复用内存中的 remaining，不再重复全表扫描 IndexedDB）
+    const remaining = metas.filter((m) => !evictedKeys.has(m.key));
+    let total = remaining.reduce((sum, m) => sum + m.bytes, 0);
     if (total > conf.maxTotalBytes) {
-      const sorted = (await db.segmentMeta.toArray()).sort((a, b) => a.lastAccess - b.lastAccess);
-      for (const m of sorted) {
+      remaining.sort((a, b) => a.lastAccess - b.lastAccess);
+      for (const m of remaining) {
         if (total <= conf.maxTotalBytes) break;
         total -= m.bytes;
-        await remove(m.key);
+        evictedKeys.add(m.key);
       }
     }
-    return removed;
+
+    if (evictedKeys.size === 0) return 0;
+    const keys = [...evictedKeys];
+    await Promise.all([
+      ...keys.map((k) => cache.delete(k)),
+      db.segmentMeta.bulkDelete(keys),
+    ]);
+    return keys.length;
   } catch {
     return 0;
   }
@@ -253,6 +268,8 @@ export async function getCacheSummary(): Promise<CacheSummary> {
 
 export async function clearVideoCache(): Promise<void> {
   const store = cacheStore();
+  openCachePromise = undefined;
+  cachedStoreRef = undefined;
   try {
     if (store) await store.delete(VIDEO_CACHE_NAME);
     await db.segmentMeta.clear();
@@ -263,10 +280,13 @@ export async function deleteEpisodeCache(episodeKey: string): Promise<void> {
   const store = cacheStore();
   try {
     const metas = await db.segmentMeta.where('episodeKey').equals(episodeKey).toArray();
-    if (store) {
-      const cache = await store.open(VIDEO_CACHE_NAME);
-      await Promise.all(metas.map((m) => cache.delete(m.key)));
-    }
-    await db.segmentMeta.bulkDelete(metas.map((m) => m.key));
+    if (metas.length === 0) return;
+    const keys = metas.map((m) => m.key);
+    await Promise.all([
+      store
+        ? openVideoCache(store).then((cache) => Promise.all(keys.map((k) => cache.delete(k))))
+        : Promise.resolve(),
+      db.segmentMeta.bulkDelete(keys),
+    ]);
   } catch { /* 忽略 */ }
 }

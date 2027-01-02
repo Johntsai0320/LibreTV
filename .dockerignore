@@ -20,3 +20,12 @@ docker-compose.yml
 docs
 README.md
 LICENSE
+*.md
+.env.example
+
+# 测试与开发工具配置（不参与生产镜像构建）
+**/*.test.ts
+**/*.test.tsx
+vitest.config.ts
+eslint.config.mjs
+.agents

@@ -18,6 +18,71 @@ interface SearchBody {
 /** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
 const SEARCH_CACHE_TTL = 60 * 1000;
 
+/** 单源搜索结果缓存：(sourceUrl, wd) → 90s TTL，跨不同源集合与开关 R18 时均可复用 */
+const SOURCE_SEARCH_CACHE_TTL = 90 * 1000;
+const SOURCE_SEARCH_CACHE_MAX = 1000;
+
+interface SourceSearchCacheEntry {
+  list: SearchResultItem[];
+  expiresAt: number;
+}
+
+interface SourceSearchInflight {
+  promise: Promise<SourceSearchOutcome>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const sourceSearchCache = new Map<string, SourceSearchCacheEntry>();
+const sourceSearchInflight = new Map<string, SourceSearchInflight>();
+const zhHansCollator = new Intl.Collator('zh-Hans-CN');
+
+function getCachedSourceSearch(key: string): SearchResultItem[] | undefined {
+  const entry = sourceSearchCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    sourceSearchCache.delete(key);
+    return undefined;
+  }
+  sourceSearchCache.delete(key);
+  sourceSearchCache.set(key, entry);
+  return entry.list;
+}
+
+function setCachedSourceSearch(key: string, list: SearchResultItem[]): void {
+  sourceSearchCache.delete(key);
+  if (sourceSearchCache.size >= SOURCE_SEARCH_CACHE_MAX) {
+    const now = Date.now();
+    for (const [k, v] of sourceSearchCache) {
+      if (now > v.expiresAt) sourceSearchCache.delete(k);
+    }
+    while (sourceSearchCache.size >= SOURCE_SEARCH_CACHE_MAX) {
+      const oldest = sourceSearchCache.keys().next().value;
+      if (oldest === undefined) break;
+      sourceSearchCache.delete(oldest);
+    }
+  }
+  sourceSearchCache.set(key, { list, expiresAt: Date.now() + SOURCE_SEARCH_CACHE_TTL });
+}
+
+function remapOutcomeForSource(outcome: SourceSearchOutcome, source: SourceConfig): SourceSearchOutcome {
+  if (outcome.list.length === 0 && outcome.sourceKey === source.key) return outcome;
+  return {
+    ...outcome,
+    sourceKey: source.key,
+    list: outcome.list.map((item) => ({
+      ...item,
+      sourceKey: source.key,
+      sourceName: source.name,
+      isAdult: source.isAdult,
+    })),
+  };
+}
+
+function abortErrorOutcome(source: SourceConfig): SourceSearchOutcome {
+  return { sourceKey: source.key, ok: false, list: [], error: '请求已取消', ms: 0 };
+}
+
 /** 单次搜索最多接受的源数量（preset 源库已超过 50 个，放宽至 100） */
 const MAX_SEARCH_SOURCES = 100;
 
@@ -98,7 +163,7 @@ async function runWithConcurrency<T>(
 }
 
 /**
- * 服务端聚合搜索（单源执行器）：
+ * 服务端聚合搜索（单源执行器，含 (sourceUrl, wd) 90s 缓存与在途合并）：
  * - 先同步校检 URL 合法性（内网字面量直接拒绝，零 DNS 开销），后续由 fetchUpstream 内部逐跳做 DNS/SSRF 校验，
  *   省去额外一次重复 DNS lookup；
  * - 任一分页成功即记录 partialResults 与 anyHttpSuccess：即使后续分页或繁简备援变体触发死线，
@@ -121,6 +186,91 @@ async function searchSource(
   if (!isValidProxyUrl(source.url)) {
     return finish({ sourceKey: source.key, ok: false, list: [], error: '目标地址不在允许范围内（仅支持公网 http/https）' });
   }
+  if (reqSignal?.aborted) {
+    return abortErrorOutcome(source);
+  }
+
+  const base = source.url.replace(/\/+$/, '');
+  const sourceCacheKey = `${base}\n${wd}`;
+  const cachedList = getCachedSourceSearch(sourceCacheKey);
+  if (cachedList) {
+    return remapOutcomeForSource({ sourceKey: source.key, ok: true, list: cachedList, ms: 0 }, source);
+  }
+
+  let entry = sourceSearchInflight.get(sourceCacheKey);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = executeSourceSearch(source, base, wd, controller).then((outcome) => {
+      if (outcome.ok && !controller.signal.aborted) {
+        setCachedSourceSearch(sourceCacheKey, outcome.list);
+      }
+      return outcome;
+    }).finally(() => {
+      if (sourceSearchInflight.get(sourceCacheKey)?.promise === promise) {
+        sourceSearchInflight.delete(sourceCacheKey);
+      }
+    });
+    entry = { promise, controller, waiters: 0 };
+    sourceSearchInflight.set(sourceCacheKey, entry);
+  }
+
+  entry.waiters += 1;
+  const activeEntry = entry;
+  let released = false;
+  const releaseWaiter = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+    if (aborted && activeEntry.waiters === 0) {
+      activeEntry.controller.abort(reqSignal?.reason ?? new DOMException('请求已取消', 'AbortError'));
+    }
+  };
+
+  if (!reqSignal) {
+    try {
+      const outcome = await activeEntry.promise;
+      return remapOutcomeForSource(outcome, source);
+    } finally {
+      releaseWaiter(false);
+    }
+  }
+
+  let onAbort: (() => void) | undefined;
+  const abortedPromise = new Promise<SourceSearchOutcome>((resolve) => {
+    onAbort = () => {
+      releaseWaiter(true);
+      resolve(abortErrorOutcome(source));
+    };
+    if (reqSignal.aborted) {
+      onAbort();
+    } else {
+      reqSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
+  try {
+    const outcome = await Promise.race([
+      activeEntry.promise.then((res) => remapOutcomeForSource(res, source)),
+      abortedPromise,
+    ]);
+    return outcome;
+  } finally {
+    if (onAbort) reqSignal.removeEventListener('abort', onAbort);
+    releaseWaiter(false);
+  }
+}
+
+async function executeSourceSearch(
+  source: SourceConfig,
+  base: string,
+  wd: string,
+  controller: AbortController
+): Promise<SourceSearchOutcome> {
+  const start = Date.now();
+  const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
+    ...outcome,
+    ms: Date.now() - start,
+  });
 
   const plans = extractUpstreamPlans(wd);
   if (plans.length === 0) {
@@ -129,16 +279,6 @@ async function searchSource(
 
   const deadlineAt = start + SEARCH_SOURCE_TIMEOUT_MS;
   const remainingMs = () => deadlineAt - Date.now();
-
-  // 死线到点或客户端断开均中断该源在途请求，避免后台继续空耗
-  const controller = new AbortController();
-  const onReqAbort = () => controller.abort(reqSignal?.reason ?? new DOMException('请求已取消', 'AbortError'));
-  if (reqSignal) {
-    if (reqSignal.aborted) {
-      return finish({ sourceKey: source.key, ok: false, list: [], error: '请求已取消' });
-    }
-    reqSignal.addEventListener('abort', onReqAbort, { once: true });
-  }
 
   let anyHttpSuccess = false;
   const partialResults: SearchResultItem[] = [];
@@ -170,7 +310,6 @@ async function searchSource(
     }, SEARCH_SOURCE_TIMEOUT_MS);
   });
 
-  const base = source.url.replace(/\/+$/, '');
   const fetchPage = async (queryWd: string, page: number) => {
     const budget = remainingMs();
     if (budget <= 0) {
@@ -262,7 +401,7 @@ async function searchSource(
     const runPromise = run()
       .then(finish)
       .catch((err: unknown): SourceSearchOutcome => {
-        if (isTimeoutError(err) && !reqSignal?.aborted) {
+        if (isTimeoutError(err)) {
           const recovered = partialOutcome();
           if (recovered) return recovered;
         }
@@ -271,7 +410,7 @@ async function searchSource(
           ok: false,
           list: [],
           error: err instanceof Error ? err.message : '请求失败',
-          timedOut: isTimeoutError(err) && !reqSignal?.aborted,
+          timedOut: isTimeoutError(err),
         });
       });
     return await Promise.race([runPromise, deadline]);
@@ -281,11 +420,10 @@ async function searchSource(
       ok: false,
       list: [],
       error: err instanceof Error ? err.message : '请求失败',
-      timedOut: isTimeoutError(err) && !reqSignal?.aborted,
+      timedOut: isTimeoutError(err),
     });
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer);
-    if (reqSignal) reqSignal.removeEventListener('abort', onReqAbort);
   }
 }
 
@@ -304,19 +442,29 @@ function aggregateOutcomes(outcomes: SourceSearchOutcome[], wd: string, filterAd
   list = filterRelevantResults(list, wd);
 
   // 精确命中（忽略标点、简繁差异）排在最前，其余按名称（与旧版一致），名称相同按源名
+  // 预计算归一化键与使用缓存的 Intl.Collator，避免排序 comparator 反复转简繁与创建 locale 实例
   const exactKeys = new Set(
     [wd, ...extractUpstreamPlans(wd).map((p) => p.primary)]
       .map(normalizeTitle)
       .filter(Boolean)
   );
-  list.sort((a, b) => {
-    const aExact = exactKeys.has(normalizeTitle(a.name || '')) ? 0 : 1;
-    const bExact = exactKeys.has(normalizeTitle(b.name || '')) ? 0 : 1;
-    if (aExact !== bExact) return aExact - bExact;
-    const nameCompare = (a.name || '').localeCompare(b.name || '', 'zh-Hans-CN');
-    if (nameCompare !== 0) return nameCompare;
-    return (a.sourceName || '').localeCompare(b.sourceName || '', 'zh-Hans-CN');
+  const decorated = list.map((item) => {
+    const name = item.name || '';
+    const sourceName = item.sourceName || '';
+    return {
+      item,
+      exactRank: exactKeys.has(normalizeTitle(name)) ? 0 : 1,
+      name,
+      sourceName,
+    };
   });
+  decorated.sort((a, b) => {
+    if (a.exactRank !== b.exactRank) return a.exactRank - b.exactRank;
+    const nameCompare = zhHansCollator.compare(a.name, b.name);
+    if (nameCompare !== 0) return nameCompare;
+    return zhHansCollator.compare(a.sourceName, b.sourceName);
+  });
+  list = decorated.map((d) => d.item);
 
   const failures = outcomes
     .filter((o) => !o.ok)

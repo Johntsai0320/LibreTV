@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/fetch-utils', () => ({
+  isSSRFBlockedError: () => false,
   fetchUpstream: vi.fn(
     async () =>
       new Response(state.rawText ?? JSON.stringify(state.body), {
@@ -113,7 +114,7 @@ describe('GET /api/source-list', () => {
 
   it('服务端校验拦下全部条目时提示原因而非静默成功', async () => {
     state.body = { sites: [{ name: '内网源', type: 1, api: 'https://192.168.1.2/api.php/provide/vod' }] };
-    state.proxyAllowed = () => false;
+    state.proxyAllowed = (url) => !url.includes('192.168');
 
     const res = await GET(makeRequest());
     const data = await readJson(res);

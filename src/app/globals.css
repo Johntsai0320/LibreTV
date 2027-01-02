@@ -71,9 +71,10 @@ body {
   @apply bg-page text-content antialiased;
 }
 
-/* 暗色主题：模拟旧版 .page-bg 的深蓝黑纵向渐变 */
+/* 暗色主题：模拟旧版 .page-bg 的深蓝黑纵向渐变（避免 background-attachment: fixed 触发全屏滚动重绘） */
 .dark body {
-  background: linear-gradient(180deg, rgb(11 16 26), rgb(20 28 41)) fixed;
+  background: linear-gradient(180deg, rgb(11 16 26), rgb(20 28 41));
+  min-height: 100vh;
 }
 
 body {
@@ -83,7 +84,7 @@ body {
 
 @layer components {
   .card {
-    @apply bg-card border border-line rounded-lg overflow-hidden transition-all duration-200;
+    @apply bg-card border border-line rounded-lg overflow-hidden transition-[transform,box-shadow,border-color,background-color] duration-200;
   }
   .btn {
     @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed;

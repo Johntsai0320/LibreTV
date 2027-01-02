@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchUpstream } from './fetch-utils';
+import { clearCache, fetchUpstream, getCache, getOrFetchCached, setCache } from './fetch-utils';
 
 /**
  * 安全跳转测试：mock 全局 fetch，验证 302 跳转到内网地址会被拒绝，
@@ -138,3 +138,62 @@ describe('fetchUpstream 安全跳转', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 });
+
+describe('fetch-utils LRU cache & in-flight coalescing', () => {
+  afterEach(() => {
+    clearCache();
+  });
+
+  it('超过 500 条时仅淘汰最久未使用的条目，而非清空整表', () => {
+    for (let i = 0; i < 500; i++) {
+      setCache(`k${i}`, i, 60_000);
+    }
+    // 刷新 k0，使 k1 成为最久未使用条目
+    expect(getCache<number>('k0')).toBe(0);
+    setCache('k500', 500, 60_000);
+
+    expect(getCache<number>('k0')).toBe(0);
+    expect(getCache<number>('k1')).toBeUndefined();
+    expect(getCache<number>('k499')).toBe(499);
+    expect(getCache<number>('k500')).toBe(500);
+  });
+
+  it('getOrFetchCached 合并并发请求，不缓存 rejected 结果及 shouldCache=false 值', async () => {
+    let calls = 0;
+    let resolveLoader!: (value: string) => void;
+    const loader = () => {
+      calls += 1;
+      return new Promise<string>((resolve) => {
+        resolveLoader = resolve;
+      });
+    };
+
+    const p1 = getOrFetchCached('shared', 60_000, loader);
+    const p2 = getOrFetchCached('shared', 60_000, loader);
+    resolveLoader('hello');
+    expect(await Promise.all([p1, p2])).toEqual(['hello', 'hello']);
+    expect(calls).toBe(1);
+    expect(await getOrFetchCached('shared', 60_000, loader)).toBe('hello');
+    expect(calls).toBe(1);
+
+    let missCalls = 0;
+    const nullLoader = async () => {
+      missCalls += 1;
+      return null;
+    };
+    expect(await getOrFetchCached('nullable', 60_000, nullLoader, (v) => v !== null)).toBeNull();
+    expect(await getOrFetchCached('nullable', 60_000, nullLoader, (v) => v !== null)).toBeNull();
+    expect(missCalls).toBe(2);
+
+    let failCalls = 0;
+    const flakyLoader = async () => {
+      failCalls += 1;
+      if (failCalls === 1) throw new Error('boom');
+      return 'recovered';
+    };
+    await expect(getOrFetchCached('flaky', 60_000, flakyLoader)).rejects.toThrow('boom');
+    expect(await getOrFetchCached('flaky', 60_000, flakyLoader)).toBe('recovered');
+    expect(failCalls).toBe(2);
+  });
+});
+

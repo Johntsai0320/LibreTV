@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { api } from '@/lib/client-api';
 import type { SourceConfig, SearchResultItem } from '@/lib/types';
 import { buildWatchUrl, cn, formatDuration } from '@/lib/utils';
-import { useAppStore, resolveSource } from '@/lib/store';
+import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
 import {
   matchesQualityFilter,
   QUALITY_FILTER_OPTIONS,
@@ -23,7 +23,7 @@ import { QualityBadge } from './quality-badge';
 import { useQualityProbe } from './use-quality-probe';
 
 /**
- * 换源面板：跨源按标题搜索 → 匹配同名/同前缀资源 → 并发测速（详情接口耗时）→ 按速度排序展示。
+ * 换源面板：跨源按标题流式搜索 → 匹配同名/同前缀资源 → 到一个测一个详情耗时 → 按速度排序展示。
  * 切换时保留当前集数索引（旧版 switchToResource 逻辑的去 DOM 化重写）。
  */
 
@@ -56,7 +56,14 @@ export function SwitchSourceModal({
   currentIndex: number;
   onClose: () => void;
 }) {
-  const store = useAppStore();
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const envSources = useAppStore((s) => s.envSources);
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const sourceHealth = useAppStore((s) => s.sourceHealth);
+  const subscriptions = useAppStore((s) => s.subscriptions);
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+  const imageProxyMode = useAppStore((s) => s.imageProxyMode);
+  const customImageProxy = useAppStore((s) => s.customImageProxy);
   const router = useRouter();
   const { toast } = useToast();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -82,14 +89,16 @@ export function SwitchSourceModal({
   const sources = useMemo(() => {
     // selectedKeys 可能含历史残留的重复 key：按 key 去重，避免同源重复搜索/测速与 React key 撞车
     const seen = new Set<string>();
-    return store.selectedKeys
-      .map((key) => resolveSource(store, key))
+    return selectedKeys
+      .map((key) => resolveSource({ customAPIs, envSources }, key))
       .filter((s): s is SourceConfig => {
         if (!s || seen.has(s.key)) return false;
         seen.add(s.key);
         return true;
-      });
-  }, [store]);
+      })
+      .filter((s) => !isSourceDisabled({ sourceHealth }, s.key))
+      .filter((s) => !isInDisabledSubscription({ subscriptions }, s.key));
+  }, [customAPIs, envSources, selectedKeys, sourceHealth, subscriptions]);
 
   useEffect(() => {
     // 弹窗打开期间锁定背景滚动；Esc 关闭（与其它弹窗一致）
@@ -112,42 +121,64 @@ export function SwitchSourceModal({
     // 关闭弹窗时中止在途请求：否则 N 个源的搜索 + N 个详情测速会继续占用网络与后端
     const controller = new AbortController();
     let cancelled = false;
+    const title = toSimplified(currentTitle.trim());
+    const sourceByKey = new Map(sources.map((s) => [s.key, s]));
+    const matchedKeys = new Set<string>();
+    const speedTasks: Promise<void>[] = [];
+
+    const matchAndStartSpeed = (sourceKey: string, hits: SearchResultItem[]) => {
+      if (matchedKeys.has(sourceKey)) return;
+      const source = sourceByKey.get(sourceKey);
+      if (!source || hits.length === 0) return;
+      // 匹配口径：优先完全同名，其次名称以标题开头（兼容「小偷 HD」「小偷[电影解说]」这类修饰名）。
+      const exact =
+        hits.find((r) => toSimplified((r.name || '').trim()) === title) ??
+        hits.find((r) => toSimplified((r.name || '').trim()).startsWith(title));
+      if (!exact) return;
+      matchedKeys.add(sourceKey);
+      const task = api.detailSpeed(exact.vodId, source, controller.signal).then((r) => {
+        if (cancelled) return;
+        const next: Candidate = {
+          source,
+          result: exact,
+          ok: r.ok,
+          ms: r.ms,
+          episodes: r.detail?.episodes.length ?? 0,
+          error: r.ok ? undefined : r.error,
+        };
+        setCandidates((prev) => {
+          const k = candidateKey(next);
+          if (prev.some((x) => candidateKey(x) === k)) return prev;
+          return [...prev, next];
+        });
+      });
+      speedTasks.push(task);
+    };
 
     (async () => {
-      // 1) 并行搜索所有选中源
+      setCandidates([]);
       setPhase('searching');
       try {
-        const { list } = await api.search(currentTitle, sources, store.yellowFilter, { signal: controller.signal });
+        const { list } = await api.search(currentTitle, sources, yellowFilter, {
+          signal: controller.signal,
+          onSource: (outcome) => {
+            if (cancelled || !outcome.ok || outcome.list.length === 0) return;
+            matchAndStartSpeed(outcome.sourceKey, outcome.list);
+          },
+        });
         if (cancelled) return;
-
-        // 匹配口径：优先完全同名，其次名称以标题开头（兼容「小偷 HD」「小偷[电影解说]」这类修饰名）。
-        // 都没有则不展示该源——不再兜底取搜索第一条，避免把搜到的其他影片（如搜「小偷」
-        // 命中的《宝贝 小偷与大盗》）误当成换源目标。
-        const title = toSimplified(currentTitle.trim());
-        const matched: Candidate[] = [];
-        for (const s of sources) {
-          const hits = list.filter((r) => r.sourceKey === s.key);
-          const exact =
-            hits.find((r) => toSimplified((r.name || '').trim()) === title) ??
-            hits.find((r) => toSimplified((r.name || '').trim()).startsWith(title));
-          if (exact) matched.push({ source: s, result: exact });
+        // 兼容非流式回退或缓存直出 done 事件：确保所有源都被检查到
+        if (list.length > 0) {
+          for (const s of sources) {
+            if (matchedKeys.has(s.key)) continue;
+            matchAndStartSpeed(s.key, list.filter((r) => r.sourceKey === s.key));
+          }
         }
-
-        // 2) 并发测速（详情接口耗时）并获取集数
-        setPhase('testing');
-        await Promise.all(
-          matched.map(async (c) => {
-            const r = await api.detailSpeed(c.result.vodId, c.source, controller.signal);
-            if (cancelled) return;
-            c.ok = r.ok;
-            c.ms = r.ms;
-            c.episodes = r.detail?.episodes.length ?? 0;
-            c.error = r.ok ? undefined : r.error;
-          })
-        );
-        if (cancelled) return;
-        setCandidates(matched);
-        setPhase('done');
+        if (speedTasks.length > 0) {
+          setPhase('testing');
+          await Promise.all(speedTasks);
+        }
+        if (!cancelled) setPhase('done');
       } catch (err) {
         // 主动中止不算失败，不提示
         const aborted = err instanceof DOMException && err.name === 'AbortError';
@@ -165,7 +196,7 @@ export function SwitchSourceModal({
       retestAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTitle, store.yellowFilter]);
+  }, [currentTitle, yellowFilter]);
 
   const { qualities, probing, progress, probe, retry } = useQualityProbe(sources);
 
@@ -461,8 +492,8 @@ export function SwitchSourceModal({
                     {c.result.pic && !coverFailed ? (
                       <SmartImage
                         url={c.result.pic}
-                        mode={store.imageProxyMode}
-                        customProxy={store.customImageProxy}
+                        mode={imageProxyMode}
+                        customProxy={customImageProxy}
                         alt={c.result.name}
                         className="w-full h-full object-cover"
                         onExhausted={() => setImgFailed((prev) => ({ ...prev, [key]: true }))}

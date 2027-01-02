@@ -157,6 +157,7 @@ export class VideoPrefetcher {
   stop(): void {
     this.generation += 1;
     this.abort.abort();
+    this.wakeWaiters();
     this.setState({ state: 'idle', cached: 0, total: 0, bytes: 0 });
   }
 
@@ -164,9 +165,13 @@ export class VideoPrefetcher {
   setThrottled(value: boolean): void {
     this.throttled = value;
     if (!value) {
-      const waiters = this.waiters.splice(0);
-      for (const w of waiters) w();
+      this.wakeWaiters();
     }
+  }
+
+  private wakeWaiters(): void {
+    const waiters = this.waiters.splice(0);
+    for (const w of waiters) w();
   }
 
   getStats(): PrefetchStats {
@@ -191,12 +196,7 @@ export class VideoPrefetcher {
   private waitForResume(generation: number): Promise<void> {
     if (!this.throttled || generation !== this.generation) return Promise.resolve();
     return new Promise((resolve) => {
-      const check = setInterval(() => {
-        if (!this.throttled || generation !== this.generation) {
-          clearInterval(check);
-          resolve();
-        }
-      }, 500);
+      this.waiters.push(resolve);
     });
   }
 
@@ -204,6 +204,7 @@ export class VideoPrefetcher {
     const generation = ++this.generation;
     this.abort.abort();
     this.abort = new AbortController();
+    this.wakeWaiters();
     this.onProgress = options.onProgress;
     this.descriptor = descriptor;
     this.currentTime = options.currentTime;
@@ -266,6 +267,7 @@ export class VideoPrefetcher {
       while (cursor < taskQueue.length) {
         if (generation !== this.generation) return;
         await this.waitForResume(generation);
+        if (generation !== this.generation) return;
         const task = taskQueue[cursor++];
         if (!task) return;
         const key = buildSegmentCacheKey(task.url);

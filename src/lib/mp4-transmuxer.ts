@@ -1,9 +1,17 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- mux.js 无完整类型定义 */
-// @ts-expect-error - mux.js 没有完整的 TypeScript 类型定义
-import muxjs from 'mux.js';
+
+let muxjsPromise: Promise<any> | undefined;
+
+async function loadMuxJs(): Promise<any> {
+  if (!muxjsPromise) {
+    // @ts-expect-error - mux.js 没有完整的 TypeScript 类型定义
+    muxjsPromise = import('mux.js').then((mod) => mod.default ?? mod);
+  }
+  return muxjsPromise;
+}
 
 /**
- * MP4 转封装（基于 mux.js）。
+ * MP4 转封装（基于 mux.js，按需动态导入以避免打入首屏包）。
  *
  * HLS 的 TS 分片对浏览器不可直接播放，下载产物要做 TS→fMP4 转封装：
  * mux.js 的 Transmuxer 每次 flush 产出一段 fMP4（首次含 initSegment），
@@ -104,8 +112,13 @@ export class StreamingTransmuxer {
   ) {
     this.writer = writer;
     this.durationSeconds = options?.durationSeconds;
-    this.transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: true });
-    this.transmuxer.on('data', (segment: any) => {
+  }
+
+  private async ensureTransmuxer(): Promise<any> {
+    if (this.transmuxer) return this.transmuxer;
+    const muxjs = await loadMuxJs();
+    const transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: true });
+    transmuxer.on('data', (segment: any) => {
       const media = new Uint8Array(segment.data);
       const data: Uint8Array = this.initWritten
         ? media
@@ -123,6 +136,8 @@ export class StreamingTransmuxer {
         this.writeError = err instanceof Error ? err : new Error(String(err));
       });
     });
+    this.transmuxer = transmuxer;
+    return transmuxer;
   }
 
   setWriter(writer: { write(data: Uint8Array): Promise<void>; close?(): Promise<void>; abort?(): Promise<void> }): void {
@@ -135,8 +150,9 @@ export class StreamingTransmuxer {
 
   /** push 一个 TS 分片并立刻 flush 出 fMP4 片段 */
   async pushAndTransmux(tsData: Uint8Array): Promise<void> {
-    this.transmuxer.push(tsData);
-    this.transmuxer.flush();
+    const transmuxer = await this.ensureTransmuxer();
+    transmuxer.push(tsData);
+    transmuxer.flush();
     await this.writeChain;
     if (this.writeError) {
       const err = this.writeError;
@@ -147,7 +163,9 @@ export class StreamingTransmuxer {
 
   /** 收尾：最后一次 flush 并关闭写入流 */
   async finish(): Promise<void> {
-    this.transmuxer.flush();
+    if (this.transmuxer) {
+      this.transmuxer.flush();
+    }
     await this.writeChain;
     await this.writer?.close?.();
   }
@@ -167,7 +185,8 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
 }
 
 /** 批量转封装：push 全部分片后一次 flush，聚合为 MP4 Blob（内存型，适合小体量） */
-export function transmuxTSToMP4(tsSegments: Uint8Array[], duration?: number): Blob {
+export async function transmuxTSToMP4(tsSegments: Uint8Array[], duration?: number): Promise<Blob> {
+  const muxjs = await loadMuxJs();
   const transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: true });
   const chunks: Uint8Array[] = [];
   let initWritten = false;

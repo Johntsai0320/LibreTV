@@ -39,6 +39,14 @@ jobs:
 
       - run: npm ci --no-audit --no-fund
 
+      - name: 缓存 Next.js 构建产物
+        uses: actions/cache@v4
+        with:
+          path: .next/cache
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('src/**', 'next.config.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json') }}-
+
       # next.config.ts 只在 DOCKER_BUILD=1 时启用 output: 'standalone'
       - name: 构建 standalone 产物
         env:
@@ -81,13 +89,13 @@ jobs:
           # 必须重定向输出：后台进程占着 stdout 会让这一步一直挂着不结束
           PORT=3000 HOSTNAME=127.0.0.1 node server.js > /tmp/standalone.log 2>&1 &
           SERVER_PID=$!
-          for i in $(seq 1 30); do
-            sleep 1
+          for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:3000/api/status > /dev/null; then
-              echo "启动正常（${i}s）"
+              echo "启动正常（poll #${i}）"
               kill "$SERVER_PID"
               exit 0
             fi
+            sleep 0.25
           done
           echo '::error::standalone 包启动失败，不发布'
           cat /tmp/standalone.log

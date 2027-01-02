@@ -1,16 +1,27 @@
 'use client';
 
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { ThemeToggle } from './theme';
-import { SourceManagerDrawer } from './source-manager';
-import { FavoritesPanel } from './favorites-panel';
-import { HistoryPanel } from './history-panel';
-import { requestShowDownloadManager } from './download-manager';
+import { requestShowDownloadManager } from './download-events';
 import { Icon, type IconName } from './icon';
 import { SearchHistoryDropdown, useSearchHistory } from './search-history';
 import { cn } from '@/lib/utils';
+
+const SourceManagerDrawer = dynamic(
+  () => import('./source-manager').then((m) => m.SourceManagerDrawer),
+  { ssr: false }
+);
+const FavoritesPanel = dynamic(
+  () => import('./favorites-panel').then((m) => m.FavoritesPanel),
+  { ssr: false }
+);
+const HistoryPanel = dynamic(
+  () => import('./history-panel').then((m) => m.HistoryPanel),
+  { ssr: false }
+);
 
 /** 顶部导航：Logo、搜索框（首页外）、收藏、历史、设置 */
 export function Header({ showSearch = false }: { showSearch?: boolean }) {
@@ -48,7 +59,7 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
         <div className="max-w-6xl mx-auto px-4 h-14 flex items-center gap-2 sm:gap-3">
           <Link href="/" aria-label="LibreTV 首页" className="flex items-center shrink-0">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/icons/icon-512.png" alt="LibreTV" className="w-7 h-7 rounded-lg" />
+            <img src="/icons/icon-96.png" alt="LibreTV" className="w-7 h-7 rounded-lg" />
           </Link>
 
           {showSearch && (
@@ -199,9 +210,9 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
         )}
       </header>
 
-      <SourceManagerDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <FavoritesPanel open={favoritesOpen} onClose={() => setFavoritesOpen(false)} />
-      <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />
+      {settingsOpen && <SourceManagerDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />}
+      {favoritesOpen && <FavoritesPanel open={favoritesOpen} onClose={() => setFavoritesOpen(false)} />}
+      {historyOpen && <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />}
     </>
   );
 }

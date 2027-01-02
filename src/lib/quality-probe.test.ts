@@ -5,7 +5,7 @@ import type { SourceConfig } from './types';
 const mocks = vi.hoisted(() => ({ fetchUpstream: vi.fn() }));
 vi.mock('./fetch-utils', () => ({ fetchUpstream: mocks.fetchUpstream }));
 // 探测 대상由用例自己提供，跳过 SSRF 校验（那是 ssrf.test.ts 的职责）
-vi.mock('./ssrf', () => ({ checkUpstreamAllowed: () => Promise.resolve({ ok: true }) }));
+vi.mock('./ssrf', () => ({ isValidProxyUrl: () => true }));
 
 /**
  * 集成测试：验证「m3u8 测不出 → 下沉到分片解析」这条降级链路真的接通。

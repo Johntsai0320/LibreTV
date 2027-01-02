@@ -21,6 +21,15 @@ import {
   type SaveTarget,
 } from '@/lib/download-saver';
 import { Switch } from './settings-shared';
+import {
+  ADD_TASK_EVENT,
+  DOWNLOADS_UPDATED_EVENT,
+  enqueueDownload,
+  requestShowDownloadManager,
+  type AddDownloadPayload,
+} from './download-events';
+
+export { DOWNLOADS_UPDATED_EVENT, enqueueDownload, requestShowDownloadManager, type AddDownloadPayload };
 
 /**
  * 全局下载管理器（UI 采用本站 Drawer 模式）：
@@ -36,15 +45,6 @@ import { Switch } from './settings-shared';
 const MAX_CONCURRENT_DOWNLOADS = 3;
 /** 进度落库节流间隔：整集动辄上千分片，逐片「写库 + 全量查询 + setState」会把长任务页面拖垮 */
 const PROGRESS_PERSIST_INTERVAL_MS = 1000;
-const ADD_TASK_EVENT = 'libretv:add-download';
-const SHOW_MANAGER_EVENT = 'libretv:show-download-manager';
-export const DOWNLOADS_UPDATED_EVENT = 'libretv:downloads-updated';
-
-export interface AddDownloadPayload {
-  url: string;
-  title: string;
-  format?: 'TS' | 'MP4';
-}
 
 /** 运行中的任务句柄（不进持久化） */
 interface RunningHandle {
@@ -54,7 +54,17 @@ interface RunningHandle {
   hasTarget: boolean;
 }
 
-export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
+export function DownloadManager({
+  isOpen,
+  onClose,
+  pendingAdds,
+  onPendingAddsConsumed,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  pendingAdds?: AddDownloadPayload[];
+  onPendingAddsConsumed?: () => void;
+}) {
   const { toast } = useToast();
   const [tasks, setTasks] = useState<DownloadTaskEntry[]>([]);
   const [capability, setCapability] = useState<'fs-access' | 'memory'>('memory');
@@ -192,56 +202,66 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   // —— 事件：新增任务（用户手势内触发，可安全弹文件选择器） ——
   // 监听器必须常驻：播放页「下载本集」在抽屉关闭时也会派发事件，
   // 若仅 isOpen 时注册，事件会凭空丢失——toast 提示了入队，实际什么都没发生
+  const handleAdd = useCallback((detail: AddDownloadPayload) => {
+    if (!detail?.url || !detail?.title) return;
+    // 无 Cache Storage（HTTP 访问 / 老浏览器）时下载必然失败——分片无处暂存。
+    // 在入队这一步就讲清楚，别让用户等到任务跑到一半才看到报错
+    if (!supportsChunkCache()) {
+      toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
+      return;
+    }
+    void (async () => {
+      const format = detail.format ?? 'MP4';
+      const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const entry: DownloadTaskEntry = {
+        id,
+        url: detail.url,
+        title: detail.title,
+        format,
+        status: 'waiting',
+        finished: 0,
+        total: 0,
+        errorNum: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      // 用户手势内预选保存目标（FS Access 弹窗必须在手势内）
+      try {
+        const target = await pickSaveTarget(`${detail.title}.${format.toLowerCase()}`);
+        (globalThis as unknown as { __dlSaveTarget?: { id: string; target: import('@/lib/download-saver').SaveTarget } }).__dlSaveTarget = {
+          id,
+          target,
+        };
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('取消')) {
+          toast('已取消下载', 'info');
+          return;
+        }
+      }
+      await db.downloads.put(entry);
+      refresh();
+      scheduleNext();
+      toast(`《${detail.title}》已加入下载队列`, 'success');
+    })();
+  }, [refresh, scheduleNext, toast]);
+
   useEffect(() => {
     const onAdd = (e: Event) => {
-      const detail = (e as CustomEvent<AddDownloadPayload>).detail;
-      if (!detail?.url || !detail?.title) return;
-      // 无 Cache Storage（HTTP 访问 / 老浏览器）时下载必然失败——分片无处暂存。
-      // 在入队这一步就讲清楚，别让用户等到任务跑到一半才看到报错
-      if (!supportsChunkCache()) {
-        toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
-        return;
-      }
-      void (async () => {
-        const format = detail.format ?? 'MP4';
-        const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const entry: DownloadTaskEntry = {
-          id,
-          url: detail.url,
-          title: detail.title,
-          format,
-          status: 'waiting',
-          finished: 0,
-          total: 0,
-          errorNum: 0,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        // 用户手势内预选保存目标（FS Access 弹窗必须在手势内）
-        try {
-          const target = await pickSaveTarget(`${detail.title}.${format.toLowerCase()}`);
-          (globalThis as unknown as { __dlSaveTarget?: { id: string; target: import('@/lib/download-saver').SaveTarget } }).__dlSaveTarget = {
-            id,
-            target,
-          };
-        } catch (err) {
-          if (err instanceof Error && err.message.includes('取消')) {
-            toast('已取消下载', 'info');
-            return;
-          }
-        }
-        await db.downloads.put(entry);
-        refresh();
-        scheduleNext();
-        toast(`《${detail.title}》已加入下载队列`, 'success');
-      })();
+      handleAdd((e as CustomEvent<AddDownloadPayload>).detail);
     };
 
     window.addEventListener(ADD_TASK_EVENT, onAdd);
     return () => {
       window.removeEventListener(ADD_TASK_EVENT, onAdd);
     };
-  }, [refresh, scheduleNext, toast]);
+  }, [handleAdd]);
+
+  // 首次触发下载事件时壳组件尚未挂载完 DownloadManager，挂载后补消费队列
+  useEffect(() => {
+    if (!pendingAdds || pendingAdds.length === 0) return;
+    for (const item of pendingAdds) handleAdd(item);
+    onPendingAddsConsumed?.();
+  }, [pendingAdds, onPendingAddsConsumed, handleAdd]);
 
   // 抽屉打开时：刷新保存能力与任务列表，并启动排队中的任务
   useEffect(() => {
@@ -461,26 +481,5 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       </div>
     </Drawer>
   );
-}
-
-/** 播放页等处调用：把一集加入下载队列（必须在用户手势内调用） */
-export function enqueueDownload(payload: AddDownloadPayload): void {
-  window.dispatchEvent(new CustomEvent(ADD_TASK_EVENT, { detail: payload }));
-}
-
-/** header 等处调用：打开下载管理器 */
-export function requestShowDownloadManager(): void {
-  window.dispatchEvent(new CustomEvent(SHOW_MANAGER_EVENT));
-}
-
-/** 全局挂载点：根布局渲染一次，监听打开事件 */
-export function GlobalDownloadManager() {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    const onShow = () => setOpen(true);
-    window.addEventListener(SHOW_MANAGER_EVENT, onShow);
-    return () => window.removeEventListener(SHOW_MANAGER_EVENT, onShow);
-  }, []);
-  return <DownloadManager isOpen={open} onClose={() => setOpen(false)} />;
 }
 

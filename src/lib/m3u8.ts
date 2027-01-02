@@ -159,10 +159,6 @@ export function stripLeadAdGroup(m3u8Content: string): string {
  */
 const AD_URL_PATTERN = /adjump|advert|\/ads?\/|\/ad[-_]/i;
 
-function looksLikeAdUrl(line: string): boolean {
-  return AD_URL_PATTERN.test(line.trim());
-}
-
 /** 仅丢弃广告组內的分片与其随附标签，保留全局变量标签（#EXTM3U/#EXT-X-TARGETDURATION）与 KEY/MAP */
 function markAdBodyForDrop(lines: string[], from: number, to: number, drop: boolean[]): void {
   const isSegment = (l: string) => {
@@ -183,55 +179,6 @@ function markAdBodyForDrop(lines: string[], from: number, to: number, drop: bool
     if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) continue;
     drop[i] = true;
   }
-}
-
-/**
- * 按 URL 特征剔除任意位置的 DISCONTINUITY 广告段（片头/中插均覆盖）。
- * 保守判定：段内**全部分片**都命中广告 URL 特征才整段剔除——只要混入一个
- * 正片分片就放过，避免按时长猜测带来的误伤（正常分段与中插广告时长重叠）。
- * 剔除时保留段前那个 DISCONTINUITY 作正片分段边界，因此不会出现双标记；
- * 同时覆盖「首个 DISCONTINUITY 之前的首组」片头广告（后续还有分段时）；
- * 段内 EXT-X-KEY / EXT-X-MAP 与片头逻辑同理保留。
- */
-function stripMarkedAdGroups(m3u8Content: string): string {
-  if (!m3u8Content) return '';
-  const lines = m3u8Content.split('\n');
-  const isDisc = (l: string) => l.trim() === '#EXT-X-DISCONTINUITY';
-  const isSegment = (l: string) => {
-    const t = l.trim();
-    return t !== '' && !t.startsWith('#');
-  };
-
-  const groups = scanGroups(lines, isDisc, isSegment);
-  if (groups.length < 2) return m3u8Content;
-
-  const drop = new Array<boolean>(lines.length).fill(false);
-  for (let k = 0; k < groups.length; k++) {
-    const g = groups[k];
-    if (g.count === 0) continue;
-    // 首组之后必须还有正片分片才能剔除，避免整条流只剩空壳
-    if (k === 0 && !groups.slice(1).some((other) => other.count > 0)) continue;
-    let allAd = true;
-    for (let i = g.start; i < g.end; i++) {
-      if (isSegment(lines[i]) && !looksLikeAdUrl(lines[i])) {
-        allAd = false;
-        break;
-      }
-    }
-    if (!allAd) continue;
-    if (g.discLine >= 0) {
-      drop[g.discLine] = true;
-      for (let i = g.start; i < g.end; i++) {
-        const t = lines[i].trim();
-        if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) continue;
-        drop[i] = true;
-      }
-    } else {
-      markAdBodyForDrop(lines, g.start, g.end, drop);
-    }
-  }
-  if (!drop.some(Boolean)) return m3u8Content;
-  return lines.filter((_, idx) => !drop[idx]).join('\n');
 }
 
 /**
@@ -326,55 +273,7 @@ function scanGroups(lines: string[], isDisc: (l: string) => boolean, isSegment: 
 }
 
 /**
- * 剔除「长正片段之间的超短插入段」（URL 无特征的纯时长型中插广告）。
- * 判定：段时长 ≤ 30s，且前后邻段时长都 ≥ 120s。基于原始分组一次性评估，
- * 不级联；dytt 式「全片都是短段」的源因邻段不满足长段条件而完全不触发。
- * 首组交由片头启发式处理，本函数只看 k ≥ 1 的组。
- */
-function stripInterstitialAdGroups(m3u8Content: string): string {
-  if (!m3u8Content) return '';
-  const lines = m3u8Content.split('\n');
-  const isDisc = (l: string) => l.trim() === '#EXT-X-DISCONTINUITY';
-  const isSegment = (l: string) => {
-    const t = l.trim();
-    return t !== '' && !t.startsWith('#');
-  };
-
-  const groups = scanGroups(lines, isDisc, isSegment);
-  const drop = new Array<boolean>(lines.length).fill(false);
-  for (let k = 1; k < groups.length; k++) {
-    const g = groups[k];
-    const prev = groups[k - 1];
-    const next = groups[k + 1];
-    if (g.count === 0 || g.discLine < 0) continue;
-    if (g.seconds <= 0 || g.seconds > INTERSTITIAL_MAX_SECONDS) continue;
-    if (!prev || prev.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
-    if (!next || next.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
-    drop[g.discLine] = true;
-    for (let i = g.start; i < g.end; i++) {
-      const t = lines[i].trim();
-      if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) continue;
-      drop[i] = true;
-    }
-  }
-  if (!drop.some(Boolean)) return m3u8Content;
-  return lines.filter((_, idx) => !drop[idx]).join('\n');
-}
-
-/** 清除首个分片之前的 DISCONTINUITY：其前没有媒体内容，标记无语义（hls.js 的 cc 从 0 开始） */
-function stripLeadingDisc(content: string): string {
-  const lines = content.split('\n');
-  const firstSeg = lines.findIndex((l) => {
-    const t = l.trim();
-    return t !== '' && !t.startsWith('#');
-  });
-  if (firstSeg <= 0) return content;
-  const kept = lines.filter((l, i) => !(i < firstSeg && l.trim() === '#EXT-X-DISCONTINUITY'));
-  return kept.length === lines.length ? content : kept.join('\n');
-}
-
-/**
- * 广告过滤总入口（播放 loader 与下载解析共用），按可靠度依次：
+ * 广告过滤总入口（播放 loader 与下载解析共用），单趟分词/分组完成全部规则：
  * 1. URL 特征广告段（adjump 等，含首个 DISCONTINUITY 前与任意中插）；
  * 2. 长正片段之间的超短插入段（纯时长型中插广告）；
  * 3. 首分片无前导标记的片头广告段（首组短段 + 长正片）；
@@ -383,9 +282,214 @@ function stripLeadingDisc(content: string): string {
  */
 export function stripAdGroups(m3u8Content: string): string {
   if (!m3u8Content) return '';
-  return stripLeadingDisc(
-    stripLeadAdGroup(
-      stripPreDiscOpeningAdGroup(stripInterstitialAdGroups(stripMarkedAdGroups(m3u8Content)))
-    )
-  );
+  const lines = m3u8Content.split('\n');
+  const len = lines.length;
+  const trimmed = new Array<string>(len);
+  const isDiscArr = new Uint8Array(len);
+  const isSegArr = new Uint8Array(len);
+  const isKeyOrMapArr = new Uint8Array(len);
+  const isBodyTagArr = new Uint8Array(len);
+
+  const discIdx: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const t = lines[i].trim();
+    trimmed[i] = t;
+    if (t === '#EXT-X-DISCONTINUITY') {
+      isDiscArr[i] = 1;
+      discIdx.push(i);
+    } else if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) {
+      isKeyOrMapArr[i] = 1;
+    } else if (t.startsWith('#EXTINF:') || t.startsWith('#EXT-X-BYTERANGE:')) {
+      isBodyTagArr[i] = 1;
+    } else if (t !== '' && !t.startsWith('#')) {
+      isSegArr[i] = 1;
+    }
+  }
+  if (discIdx.length === 0) return m3u8Content;
+
+  interface SinglePassGroup {
+    start: number;
+    end: number;
+    discLine: number;
+    seconds: number;
+    count: number;
+    allAd: boolean;
+  }
+
+  let groups: SinglePassGroup[] = [];
+  const bounds = [0, ...discIdx, len];
+  for (let k = 0; k < bounds.length - 1; k++) {
+    const start = k === 0 ? 0 : bounds[k] + 1;
+    const end = bounds[k + 1];
+    let seconds = 0;
+    let count = 0;
+    let allAd = true;
+    for (let i = start; i < end; i++) {
+      if (isBodyTagArr[i] && trimmed[i].startsWith('#EXTINF:')) {
+        const m = trimmed[i].match(/^#EXTINF:([\d.]+)/);
+        if (m) seconds += parseFloat(m[1]) || 0;
+      } else if (isSegArr[i]) {
+        count += 1;
+        if (allAd && !AD_URL_PATTERN.test(trimmed[i])) allAd = false;
+      }
+    }
+    groups.push({ start, end, discLine: k === 0 ? -1 : bounds[k], seconds, count, allAd });
+  }
+
+  const drop = new Uint8Array(len);
+  let hasDrop = false;
+
+  const dropGroupBody = (start: number, end: number, onlyFromBodyStart: boolean) => {
+    let bodyStart = start;
+    if (onlyFromBodyStart) {
+      bodyStart = -1;
+      for (let i = start; i < end; i++) {
+        if (isBodyTagArr[i] || isSegArr[i]) {
+          bodyStart = i;
+          break;
+        }
+      }
+      if (bodyStart < 0) return;
+    }
+    for (let i = bodyStart; i < end; i++) {
+      if (isKeyOrMapArr[i]) continue;
+      drop[i] = 1;
+      hasDrop = true;
+    }
+  };
+
+  // 1. URL 特征广告段（adjump 等）
+  if (groups.length >= 2) {
+    let hasOtherSegments = false;
+    for (let k = 1; k < groups.length; k++) {
+      if (groups[k].count > 0) {
+        hasOtherSegments = true;
+        break;
+      }
+    }
+    const nextGroups: SinglePassGroup[] = [];
+    for (let k = 0; k < groups.length; k++) {
+      const g = groups[k];
+      if (g.count > 0 && g.allAd && (k !== 0 || hasOtherSegments)) {
+        if (g.discLine >= 0) {
+          drop[g.discLine] = 1;
+          hasDrop = true;
+          dropGroupBody(g.start, g.end, false);
+          // 合并语义：剔除组前 DISCONTINUITY 后，该组残余（KEY/MAP）并入前一组，seconds/count 不变
+          continue;
+        }
+        dropGroupBody(g.start, g.end, true);
+        nextGroups.push({ ...g, seconds: 0, count: 0, allAd: false });
+        continue;
+      }
+      nextGroups.push(g);
+    }
+    groups = nextGroups;
+  }
+
+  // 2. 长正片段之间的超短插入段（基于本阶段原始分组快照一次性评估，不级联）
+  if (groups.length >= 3) {
+    const keep = new Uint8Array(groups.length);
+    keep.fill(1);
+    for (let k = 1; k < groups.length; k++) {
+      const g = groups[k];
+      const prev = groups[k - 1];
+      const next = groups[k + 1];
+      if (g.count === 0 || g.discLine < 0) continue;
+      if (g.seconds <= 0 || g.seconds > INTERSTITIAL_MAX_SECONDS) continue;
+      if (!prev || prev.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
+      if (!next || next.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
+      drop[g.discLine] = 1;
+      hasDrop = true;
+      dropGroupBody(g.start, g.end, false);
+      keep[k] = 0;
+    }
+    groups = groups.filter((_, k) => keep[k] === 1);
+  }
+
+  // 3. 首个 DISCONTINUITY 之前的短片头广告段（首组短段 + 后续长正片）
+  if (groups.length >= 2) {
+    const g0 = groups[0];
+    if (
+      g0.discLine < 0 &&
+      g0.count > 0 &&
+      g0.count <= LEAD_AD_MAX_SEGMENTS &&
+      g0.seconds > 0 &&
+      g0.seconds <= LEAD_AD_MAX_SECONDS
+    ) {
+      let typical = false;
+      if (groups.length >= 4) {
+        const sorted = groups.slice(1).map((g) => g.count).sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        typical = Math.abs(g0.count - median) <= Math.max(3, median * 0.5);
+      }
+      if (!typical) {
+        let restSeconds = 0;
+        let restCount = 0;
+        for (let k = 1; k < groups.length; k++) {
+          restSeconds += groups[k].seconds;
+          restCount += groups[k].count;
+        }
+        if (
+          restCount > 0 &&
+          restSeconds >= INTERSTITIAL_NEIGHBOR_MIN_SECONDS &&
+          restSeconds >= g0.seconds * 3
+        ) {
+          dropGroupBody(g0.start, g0.end, true);
+          g0.seconds = 0;
+          g0.count = 0;
+        }
+      }
+    }
+  }
+
+  // 4. 片头无特征插入段（dytt 式：首个分片前存在 DISCONTINUITY）
+  const discGroups: SinglePassGroup[] = [];
+  let segBeforeFirstDisc = false;
+  for (const g of groups) {
+    if (g.discLine >= 0) discGroups.push(g);
+    else if (g.count > 0) segBeforeFirstDisc = true;
+  }
+  if (!segBeforeFirstDisc && discGroups.length >= 2) {
+    const lead = discGroups[0];
+    let typical = false;
+    if (discGroups.length >= 4) {
+      const sorted = discGroups.slice(1).map((g) => g.count).sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)];
+      typical = Math.abs(lead.count - median) <= Math.max(3, median * 0.5);
+    }
+    if (
+      !typical &&
+      lead.count > 0 &&
+      lead.count <= LEAD_AD_MAX_SEGMENTS &&
+      lead.seconds > 0 &&
+      lead.seconds <= LEAD_AD_MAX_SECONDS
+    ) {
+      dropGroupBody(lead.start, lead.end, false);
+    }
+  }
+
+  // 5. 清除首个存活分片之前的 DISCONTINUITY
+  let firstSeg = -1;
+  for (let i = 0; i < len; i++) {
+    if (!drop[i] && isSegArr[i]) {
+      firstSeg = i;
+      break;
+    }
+  }
+  if (firstSeg > 0) {
+    for (let i = 0; i < firstSeg; i++) {
+      if (!drop[i] && isDiscArr[i]) {
+        drop[i] = 1;
+        hasDrop = true;
+      }
+    }
+  }
+
+  if (!hasDrop) return m3u8Content;
+  const out: string[] = [];
+  for (let i = 0; i < len; i++) {
+    if (!drop[i]) out.push(lines[i]);
+  }
+  return out.join('\n');
 }

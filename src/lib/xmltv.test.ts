@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { gzipSync } from 'node:zlib';
-import { currentAndNext, parseXmltv, parseXmltvTime, resolveEpgPrograms } from './xmltv';
+import { currentAndNext, parseXmltv, parseXmltvAsync, parseXmltvTime, resolveEpgPrograms } from './xmltv';
 
 // 固定「当前时间」：2024-06-01T12:00:00Z
 const NOW = Date.UTC(2024, 5, 1, 12, 0, 0);
@@ -95,6 +95,22 @@ describe('parseXmltv', () => {
   it('空输入与畸形内容不抛错', () => {
     expect(parseXmltv('', undefined, NOW).size).toBe(0);
     expect(parseXmltv('<tv><programme channel="x" start="bad" stop="bad"><title>t</title></programme></tv>', undefined, NOW).size).toBe(0);
+  });
+});
+
+describe('parseXmltvAsync', () => {
+  it('异步解压 gzip XMLTV 并与同步结果一致', async () => {
+    const compressed = gzipSync(Buffer.from(SAMPLE, 'utf8'));
+    const syncMap = parseXmltv(compressed, 24 * 60 * 60 * 1000, NOW);
+    const asyncMap = await parseXmltvAsync(compressed, 24 * 60 * 60 * 1000, NOW);
+    expect(asyncMap).toEqual(syncMap);
+  });
+
+  it('支持明文 Buffer / string 及空输入，损坏 gzip 抛出拒绝', async () => {
+    expect((await parseXmltvAsync(Buffer.from(SAMPLE, 'utf8'), undefined, NOW)).size).toBe(2);
+    expect((await parseXmltvAsync(SAMPLE, undefined, NOW)).get('cctv1')).toHaveLength(3);
+    expect((await parseXmltvAsync('', undefined, NOW)).size).toBe(0);
+    await expect(parseXmltvAsync(Buffer.from([0x1f, 0x8b, 0x00, 0x00]), undefined, NOW)).rejects.toThrow();
   });
 });
 

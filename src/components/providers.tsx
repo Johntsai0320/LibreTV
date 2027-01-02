@@ -1,14 +1,60 @@
 'use client';
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useEffect, useState, type ReactNode } from 'react';
+import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ToastProvider } from './toast';
 import { AuthProvider } from './auth';
 import { ThemeProvider } from './theme';
-import { GlobalDownloadManager } from './download-manager';
+import { ADD_TASK_EVENT, SHOW_MANAGER_EVENT, type AddDownloadPayload } from './download-events';
 import { useAppStore, hydrateLiveProbeResults } from '@/lib/store';
 import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
 import { applyEnvPresets } from '@/lib/subscription-sync';
+
+const LazyDownloadManager = dynamic(
+  () => import('./download-manager').then((m) => m.DownloadManager),
+  { ssr: false }
+);
+
+/** 极轻量事件壳：首屏不加载 DownloadManager / m3u8-downloader / mux.js，仅在首次点击下载或打开管理时挂载 */
+function DownloadManagerShell() {
+  const [mounted, setMounted] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [pendingAdds, setPendingAdds] = useState<AddDownloadPayload[]>([]);
+
+  useEffect(() => {
+    const onShow = () => {
+      setMounted(true);
+      setOpen(true);
+    };
+    const onAdd = (e: Event) => {
+      const detail = (e as CustomEvent<AddDownloadPayload>).detail;
+      if (!detail?.url || !detail?.title) return;
+      setMounted((alreadyMounted) => {
+        if (!alreadyMounted) setPendingAdds((prev) => [...prev, detail]);
+        return true;
+      });
+    };
+    window.addEventListener(SHOW_MANAGER_EVENT, onShow);
+    window.addEventListener(ADD_TASK_EVENT, onAdd);
+    return () => {
+      window.removeEventListener(SHOW_MANAGER_EVENT, onShow);
+      window.removeEventListener(ADD_TASK_EVENT, onAdd);
+    };
+  }, []);
+
+  const clearPendingAdds = useCallback(() => setPendingAdds([]), []);
+
+  if (!mounted) return null;
+  return (
+    <LazyDownloadManager
+      isOpen={open}
+      onClose={() => setOpen(false)}
+      pendingAdds={pendingAdds}
+      onPendingAddsConsumed={clearPendingAdds}
+    />
+  );
+}
 
 export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(
@@ -47,9 +93,8 @@ export function Providers({ children }: { children: ReactNode }) {
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <ToastProvider>
-          {/* 全站常驻：下载事件监听（enqueueDownload）依赖它存在——
-              挂在 Header 里会让 /watch 等不渲染 Header 的页面派发的事件凭空丢失 */}
-          <GlobalDownloadManager />
+          {/* 全站常驻轻量事件壳：下载事件监听不占首屏包体积，首次触发时按需加载 DownloadManager */}
+          <DownloadManagerShell />
           <AuthProvider>{children}</AuthProvider>
         </ToastProvider>
       </ThemeProvider>

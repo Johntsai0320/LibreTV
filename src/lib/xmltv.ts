@@ -1,5 +1,8 @@
-import { gunzipSync } from 'node:zlib';
+import { gunzip, gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
 import type { EpgProgram } from './types';
+
+const gunzipAsync = promisify(gunzip);
 
 /**
  * XMLTV 节目单解析。
@@ -68,25 +71,15 @@ function extractAttrs(attrText: string): Record<string, string> {
   return attrs;
 }
 
-/**
- * 解析 XMLTV 内容。string 直接入扫描；Buffer 自动识别 gzip（1f 8b 魔数）解压。
- * 只保留 `[now, now + windowMs]` 窗口内的节目，按频道分组并按开播时间排序。
- */
-export function parseXmltv(
-  content: string | Buffer,
-  windowMs: number = DEFAULT_WINDOW_MS,
-  now: number = Date.now()
-): Map<string, EpgProgram[]> {
-  let text: string;
-  if (Buffer.isBuffer(content)) {
-    text =
-      content.length >= 2 && content[0] === 0x1f && content[1] === 0x8b
-        ? gunzipSync(content).toString('utf8')
-        : content.toString('utf8');
-  } else {
-    text = content;
-  }
+function isGzipBuffer(buf: Buffer): boolean {
+  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
 
+function parseXmltvText(
+  text: string,
+  windowMs: number,
+  now: number
+): Map<string, EpgProgram[]> {
   const result = new Map<string, EpgProgram[]>();
   const windowEnd = now + windowMs;
 
@@ -123,6 +116,43 @@ export function parseXmltv(
   // 按开播时间排序（XMLTV 不保证顺序）
   for (const list of result.values()) list.sort((a, b) => a.start - b.start);
   return result;
+}
+
+/**
+ * 解析 XMLTV 内容（同步版本）。string 直接入扫描；Buffer 自动识别 gzip（1f 8b 魔数）解压。
+ * 只保留 `[now, now + windowMs]` 窗口内的节目，按频道分组并按开播时间排序。
+ */
+export function parseXmltv(
+  content: string | Buffer,
+  windowMs: number = DEFAULT_WINDOW_MS,
+  now: number = Date.now()
+): Map<string, EpgProgram[]> {
+  let text: string;
+  if (Buffer.isBuffer(content)) {
+    text = isGzipBuffer(content) ? gunzipSync(content).toString('utf8') : content.toString('utf8');
+  } else {
+    text = content;
+  }
+  return parseXmltvText(text, windowMs, now);
+}
+
+/**
+ * 异步解析 XMLTV 内容：gzip 解压走 libuv 线程池（zlib.gunzip），避免阻塞主事件循环。
+ */
+export async function parseXmltvAsync(
+  content: string | Buffer,
+  windowMs: number = DEFAULT_WINDOW_MS,
+  now: number = Date.now()
+): Promise<Map<string, EpgProgram[]>> {
+  let text: string;
+  if (Buffer.isBuffer(content)) {
+    text = isGzipBuffer(content)
+      ? (await gunzipAsync(content)).toString('utf8')
+      : content.toString('utf8');
+  } else {
+    text = content;
+  }
+  return parseXmltvText(text, windowMs, now);
 }
 
 /** 取某频道当前正在播出的节目与下一个节目 */

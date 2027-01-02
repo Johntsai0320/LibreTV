@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { isPasswordConfigured, verifyCastToken } from '@/lib/auth';
-import { checkLiveUrlAllowed, isBlockedByDNS, isValidProxyUrl } from '@/lib/ssrf';
-import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
+import { checkLiveUrlAllowed, isValidProxyUrl } from '@/lib/ssrf';
+import { fetchWithSafeRedirects, isSSRFBlockedError } from '@/lib/fetch-utils';
 import { rewriteM3u8, LIVE_STREAM_BASE, PROXY_BASE } from '@/lib/m3u8';
 import { resolveLiveReferer } from '@/lib/live-headers';
 import { PayloadTooLargeError, readTextWithLimit } from '@/lib/response-limit';
@@ -92,9 +92,6 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
   if (!isValidProxyUrl(targetUrl)) {
     return new NextResponse('无效的 URL', { status: 400 });
   }
-  if (await isBlockedByDNS(targetUrl)) {
-    return new NextResponse('不允许访问私有/保留网络地址', { status: 403 });
-  }
 
   const headers: Record<string, string> = { 'User-Agent': UA, Accept: '*/*' };
   try {
@@ -121,9 +118,13 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
       break;
     } catch (err) {
       lastError = err;
+      if (isSSRFBlockedError(err)) break;
     }
   }
   if (!response) {
+    if (isSSRFBlockedError(lastError)) {
+      return new NextResponse('不允许访问私有/保留网络地址', { status: 403 });
+    }
     return new NextResponse(
       `代理请求失败: ${lastError instanceof Error ? lastError.message : '未知错误'}`,
       { status: 502 }

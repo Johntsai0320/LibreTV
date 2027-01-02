@@ -4,7 +4,7 @@ import { checkLiveUrlAllowed } from '@/lib/ssrf';
 import { fetchUpstream } from '@/lib/fetch-utils';
 import { getLiveCache, setLiveCache } from '@/lib/live-cache';
 import { readBufferWithLimit } from '@/lib/response-limit';
-import { currentAndNext, parseXmltv, resolveEpgPrograms } from '@/lib/xmltv';
+import { currentAndNext, parseXmltvAsync, resolveEpgPrograms } from '@/lib/xmltv';
 import type { EpgProgram } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -15,6 +15,21 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_EPG_BYTES = 50 * 1024 * 1024;
+
+/** 同 URL 在途拉取合并，避免切换频道或多人同时冷启动时重复下载与解压数十 MB 的 XMLTV */
+const inflightEpg = new Map<string, Promise<Map<string, EpgProgram[]>>>();
+
+async function fetchAndParseEpg(url: string, cacheKey: string): Promise<Map<string, EpgProgram[]>> {
+  const res = await fetchUpstream(url, { timeoutMs: FETCH_TIMEOUT_MS, retries: 0, allowPrivate: true });
+  if (!res.ok) {
+    throw new Error(`节目单地址请求失败: ${res.status}`);
+  }
+  // gzip 由 parseXmltvAsync 内识别并异步解压（fetch 对 .gz 不会自动解压）
+  const buf = await readBufferWithLimit(res, MAX_EPG_BYTES, 'XMLTV 节目单');
+  const programMap = await parseXmltvAsync(buf, WINDOW_MS);
+  setLiveCache(cacheKey, programMap, CACHE_TTL_MS, buf.byteLength * 2);
+  return programMap;
+}
 
 /**
  * 拉取并解析 XMLTV 节目单（支持 gzip）。
@@ -40,16 +55,23 @@ export async function GET(req: Request) {
   let programMap: Map<string, EpgProgram[]> | undefined = force ? undefined : getLiveCache(key);
   if (!programMap) {
     try {
-      const res = await fetchUpstream(url, { timeoutMs: FETCH_TIMEOUT_MS, retries: 0, allowPrivate: true });
-      if (!res.ok) {
-        return jsonError(`节目单地址请求失败: ${res.status}`, 502);
+      let pending = force ? undefined : inflightEpg.get(key);
+      if (!pending) {
+        pending = fetchAndParseEpg(url, key).finally(() => {
+          if (inflightEpg.get(key) === pending) {
+            inflightEpg.delete(key);
+          }
+        });
+        inflightEpg.set(key, pending);
       }
-      // gzip 由 parseXmltv 内识别（fetch 对 .gz 不会自动解压）
-      const buf = await readBufferWithLimit(res, MAX_EPG_BYTES, 'XMLTV 节目单');
-      programMap = parseXmltv(buf, WINDOW_MS);
-      setLiveCache(key, programMap, CACHE_TTL_MS, buf.byteLength * 2);
+      programMap = await pending;
     } catch (err) {
-      return jsonError(`节目单地址请求失败: ${err instanceof Error ? err.message : '未知错误'}`, 502);
+      return jsonError(
+        err instanceof Error && err.message.startsWith('节目单地址请求失败:')
+          ? err.message
+          : `节目单地址请求失败: ${err instanceof Error ? err.message : '未知错误'}`,
+        502
+      );
     }
   }
 

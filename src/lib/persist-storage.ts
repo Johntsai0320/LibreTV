@@ -72,6 +72,9 @@ export function createThrottledStorage(): ThrottledStorage {
    * 刚写进去、而我们内存里没有的内容」——只有真有外部改动才值得让本标签 rehydrate。
    */
   let lastKnownDisk: string | null = null;
+  let lastRawValue: string | null = null;
+  /** 缓存上一次 snapshot 中每个字段的 JSON 序列化结果，避免每次 setItem 都重复 stringify 未变动字段 */
+  let previousJsonByKey = new Map<string, string | undefined>();
   const changes = new Map<string, unknown>();
   const removed = new Set<string>();
 
@@ -124,11 +127,17 @@ export function createThrottledStorage(): ThrottledStorage {
   return {
     // hydration 会补入缺省字段；比较基线必须与实际 store 一致，否则旧快照缺少的
     // 默认值会在下次普通 set 时被误认作本标签的修改，回退另一标签的新偏好。
-    syncSnapshot: (state, version) => { snapshot = { state, version }; },
+    syncSnapshot: (state, version) => {
+      snapshot = { state, version };
+      lastRawValue = null;
+      previousJsonByKey.clear();
+    },
     getItem: (name) => {
       try {
         const latest = read(name);
         lastKnownDisk = latest;
+        lastRawValue = null;
+        previousJsonByKey.clear();
         // 收到 storage 通知时，先把本标签尚未落盘的真实修改重放到最新快照再 hydrate，
         // 不能直接丢掉 pending，也不能更新基线后继续把旧内存视作新修改。
         const value = pendingName === name ? JSON.stringify(rebase(parseSnapshot(latest))) : latest;
@@ -142,14 +151,38 @@ export function createThrottledStorage(): ThrottledStorage {
       }
     },
     setItem: (name, value) => {
+      // 快速路径 1：整份快照字符串未变化，跳过 JSON.parse 与逐字段 diff
+      if (value === lastRawValue) return;
       const next = parseSnapshot(value);
       if (!next) return;
       const versionChanged = snapshot?.version !== next.version;
       const previous = snapshot?.state ?? {};
-      for (const key of new Set([...Object.keys(previous), ...Object.keys(next.state)])) {
-        if (JSON.stringify(previous[key]) === JSON.stringify(next.state[key])) continue;
-        if (Object.hasOwn(next.state, key)) {
-          changes.set(key, next.state[key]);
+      const nextJsonByKey = new Map<string, string | undefined>();
+      const keys = new Set([...Object.keys(previous), ...Object.keys(next.state)]);
+      for (const key of keys) {
+        const hasPrev = Object.hasOwn(previous, key);
+        const hasNext = Object.hasOwn(next.state, key);
+        const prevVal = previous[key];
+        const nextVal = next.state[key];
+        // 快速路径 2：同引用或相同原始值（Object.is），无需 JSON.stringify
+        if (hasPrev && hasNext && Object.is(prevVal, nextVal)) {
+          const cached = previousJsonByKey.get(key);
+          if (cached !== undefined) nextJsonByKey.set(key, cached);
+          continue;
+        }
+        let prevJson: string | undefined;
+        if (hasPrev) {
+          if (previousJsonByKey.has(key)) {
+            prevJson = previousJsonByKey.get(key);
+          } else {
+            prevJson = JSON.stringify(prevVal);
+          }
+        }
+        const nextJson = hasNext ? JSON.stringify(nextVal) : undefined;
+        if (hasNext) nextJsonByKey.set(key, nextJson);
+        if (hasPrev && hasNext && prevJson === nextJson) continue;
+        if (hasNext) {
+          changes.set(key, nextVal);
           removed.delete(key);
         } else {
           changes.delete(key);
@@ -157,6 +190,8 @@ export function createThrottledStorage(): ThrottledStorage {
         }
       }
       snapshot = next;
+      lastRawValue = value;
+      previousJsonByKey = nextJsonByKey;
       if (changes.size === 0 && removed.size === 0 && !versionChanged) return;
       pendingName = name;
       if (!timer) timer = setTimeout(flush, THROTTLE_MS);
@@ -169,6 +204,8 @@ export function createThrottledStorage(): ThrottledStorage {
       removed.clear();
       snapshot = null;
       lastKnownDisk = null;
+      lastRawValue = null;
+      previousJsonByKey.clear();
       try {
         storage?.removeItem(name);
       } catch {

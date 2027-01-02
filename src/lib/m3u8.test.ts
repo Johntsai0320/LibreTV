@@ -395,5 +395,74 @@ describe('stripPreDiscOpeningAdGroup 与 Group 0 片头广告', () => {
     const periodic = lines.join('\n');
     expect(stripPreDiscOpeningAdGroup(periodic)).toBe(periodic);
   });
+
+  it('单趟 stripAdGroups：组合片头广告 + URL 中插 + 短中插 + KEY/MAP 保留且无害输入返回原引用', () => {
+    const combined = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:8',
+      '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/key.bin"',
+      '#EXT-X-MAP:URI="init.mp4"',
+      ...segs(2, 5, 'open_'),
+      '#EXT-X-DISCONTINUITY',
+      ...segs(25, 6, 'mainA_'), // 150s
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:3,',
+      '/video/adjump/mid0.ts',
+      '#EXTINF:3,',
+      '/video/adjump/mid1.ts',
+      '#EXT-X-DISCONTINUITY',
+      ...segs(25, 6, 'mainB_'), // 150s
+      '#EXT-X-DISCONTINUITY',
+      ...segs(3, 5, 'shortAd_'), // 15s (between 150s and 150s)
+      '#EXT-X-DISCONTINUITY',
+      ...segs(25, 6, 'mainC_'), // 150s
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const out = stripAdGroups(combined);
+    expect(out).not.toContain('open_0.ts');
+    expect(out).not.toContain('/video/adjump/');
+    expect(out).not.toContain('shortAd_0.ts');
+    expect(out).toContain('#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/key.bin"');
+    expect(out).toContain('#EXT-X-MAP:URI="init.mp4"');
+    expect(out).toContain('mainA_0.ts');
+    expect(out).toContain('mainB_0.ts');
+    expect(out).toContain('mainC_0.ts');
+    // 片头前导 DISCONTINUITY 移除，仅保留 mainA|mainB 与 mainB|mainC 两个边界
+    expect(out.match(/#EXT-X-DISCONTINUITY/g)).toHaveLength(2);
+    expect(out.indexOf('mainA_0.ts')).toBeLessThan(out.indexOf('#EXT-X-DISCONTINUITY'));
+
+    const clean = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      ...segs(10, 6, 'clean_'),
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    expect(stripAdGroups(clean)).toBe(clean);
+  });
+
+  it('单趟 stripAdGroups：仅含空前导 DISCONTINUITY（无片头分片）时剥离前导标记', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-DISCONTINUITY',
+      ...segs(4, 6, 'seg_'),
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const out = stripAdGroups(playlist);
+    expect(out).not.toContain('#EXT-X-DISCONTINUITY');
+    expect(out).toContain('seg_0.ts');
+  });
+
+  it('单趟 stripAdGroups：仅含片头广告且其后无任何正片分片时保守保留原内容', () => {
+    const onlyLeadAds = [
+      '#EXTM3U',
+      '#EXTINF:3,',
+      '/video/adjump/a0.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    expect(stripAdGroups(onlyLeadAds)).toBe(onlyLeadAds);
+  });
 });
 

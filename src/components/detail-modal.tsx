@@ -23,7 +23,13 @@ import { Icon } from './icon';
  */
 
 export function DetailModal({ item, onClose }: { item: SearchResultItem | null; onClose: () => void }) {
-  const store = useAppStore();
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const envSources = useAppStore((s) => s.envSources);
+  const imageProxyMode = useAppStore((s) => s.imageProxyMode);
+  const customImageProxy = useAppStore((s) => s.customImageProxy);
+  const qualityDuration = useAppStore((s) =>
+    item ? s.qualityMap[qualityKey(item.sourceKey, item.vodId)]?.duration : undefined
+  );
   const router = useRouter();
   const { toast } = useToast();
   const [detail, setDetail] = useState<VideoDetail | null>(null);
@@ -42,7 +48,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   // 打开时把焦点移入弹窗、Tab 圈闭在弹窗内、关闭后归还焦点
   useFocusTrap(Boolean(item), panelRef);
 
-  useEffect(() => setPosterFailed(false), [item?.pic, store.imageProxyMode, store.customImageProxy]);
+  useEffect(() => setPosterFailed(false), [item?.pic, imageProxyMode, customImageProxy]);
 
   // 弹窗打开期间锁定背景滚动
   useEffect(() => {
@@ -60,7 +66,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
       setError('');
       return;
     }
-    const source = resolveSource(store, item.sourceKey, {
+    const source = resolveSource({ customAPIs, envSources }, item.sourceKey, {
       url: item.sourceUrl,
       name: item.sourceName,
     });
@@ -114,7 +120,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   };
 
   const handleToggleFavorite = async () => {
-    const source = resolveSource(store, item.sourceKey, {
+    const source = resolveSource({ customAPIs, envSources }, item.sourceKey, {
       url: item.sourceUrl,
       name: item.sourceName,
     });
@@ -142,8 +148,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
 
   // 备注与卡片同源，同样归一化，避免同一部剧在两处显示不同文案
   const remarks = formatRemarks(info?.remarks);
-  const cachedDuration = store.qualityMap[qualityKey(item.sourceKey, item.vodId)]?.duration;
-  const durationLabel = formatDuration(info?.duration ?? cachedDuration ?? item.duration);
+  const durationLabel = formatDuration(info?.duration ?? qualityDuration ?? item.duration);
   const metaRows = [
     info?.typeName && ['类型', info.typeName],
     info?.year && ['年份', info.year],
@@ -211,8 +216,8 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                 {item?.pic && !posterFailed && (
                   <SmartImage
                     url={item.pic}
-                    mode={store.imageProxyMode}
-                    customProxy={store.customImageProxy}
+                    mode={imageProxyMode}
+                    customProxy={customImageProxy}
                     alt={item.name}
                     // self-start 不能省：这一行是 flex（默认 align-items: stretch），
                     // 少了它海报会被信息列的高度拉变形，aspect-[2/3] 让位给拉伸高度，

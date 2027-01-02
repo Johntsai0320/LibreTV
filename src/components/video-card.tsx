@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import type { SearchResultItem, SourceConfig } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
 import { favoriteIdOf, toggleFavorite } from '@/lib/db';
@@ -18,6 +18,8 @@ import { useToast } from './toast';
 // —— 跨源同名聚合 ——
 
 export interface AggregatedGroup {
+  /** 稳定的跨流式更新 React key（同名同年份聚合桶不变时不卸载重建） */
+  id: string;
   key: string;
   name: string;
   year?: string;
@@ -27,8 +29,20 @@ export interface AggregatedGroup {
   items: SearchResultItem[];
 }
 
-function buildGroup(name: string, year: string | undefined, items: SearchResultItem[]): AggregatedGroup {
+export interface AggregateBucket {
+  displayName: string;
+  canonical: string;
+  items: SearchResultItem[];
+}
+
+function buildGroup(
+  canonical: string,
+  name: string,
+  year: string | undefined,
+  items: SearchResultItem[]
+): AggregatedGroup {
   return {
+    id: `${canonical}|${year ?? ''}`,
     key: `${name}|${year ?? ''}|${items.map((i) => `${i.sourceKey}_${i.vodId}`).join(',')}`,
     name,
     year,
@@ -41,14 +55,12 @@ function buildGroup(name: string, year: string | undefined, items: SearchResultI
   };
 }
 
-/**
- * 把扁平的跨源搜索结果按「同名影片」聚合：
- * - 以名称分桶；桶内年份不一致时（同名翻拍）按年份拆分，无年份的条目并入年份桶；
- * - 保持传入顺序（搜索结果已按名称排序）。
- */
-export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
-  const byKey = new Map<string, { displayName: string; items: SearchResultItem[] }>();
-  for (const item of list) {
+/** 增量将新结果追加到聚合桶 Map（流式搜索期间避免每批从头重算） */
+export function appendToAggregateMap(
+  byKey: Map<string, AggregateBucket>,
+  items: SearchResultItem[]
+): void {
+  for (const item of items) {
     const displayName = (item.name || '').trim();
     if (!displayName) continue;
     const canonical = toSimplified(displayName);
@@ -56,23 +68,38 @@ export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
     if (bucket) {
       bucket.items.push(item);
     } else {
-      byKey.set(canonical, { displayName, items: [item] });
+      byKey.set(canonical, { displayName, canonical, items: [item] });
     }
   }
+}
+
+/** 将聚合桶 Map 输出为展示分组列表 */
+export function buildGroupsFromMap(byKey: Map<string, AggregateBucket>): AggregatedGroup[] {
   const groups: AggregatedGroup[] = [];
-  for (const { displayName: name, items } of byKey.values()) {
+  for (const { displayName: name, canonical, items } of byKey.values()) {
     const years = [...new Set(items.map((i) => i.year).filter(Boolean))] as string[];
     if (years.length > 1) {
       for (const y of years) {
-        groups.push(buildGroup(name, y, items.filter((i) => i.year === y)));
+        groups.push(buildGroup(canonical, name, y, items.filter((i) => i.year === y)));
       }
       const noYear = items.filter((i) => !i.year);
-      if (noYear.length) groups.push(buildGroup(name, undefined, noYear));
+      if (noYear.length) groups.push(buildGroup(canonical, name, undefined, noYear));
     } else {
-      groups.push(buildGroup(name, years[0], items));
+      groups.push(buildGroup(canonical, name, years[0], items));
     }
   }
   return groups;
+}
+
+/**
+ * 把扁平的跨源搜索结果按「同名影片」聚合：
+ * - 以名称分桶；桶内年份不一致时（同名翻拍）按年份拆分，无年份的条目并入年份桶；
+ * - 保持传入顺序（搜索结果已按名称排序）。
+ */
+export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
+  const byKey = new Map<string, AggregateBucket>();
+  appendToAggregateMap(byKey, list);
+  return buildGroupsFromMap(byKey);
 }
 
 /**
@@ -80,7 +107,7 @@ export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
  * - 单源：点击直接打开该源详情（与旧体验一致）；
  * - 多源：显示「N 个来源」徽章，点击展开各源列表，选择具体源后打开详情。
  */
-export function AggregatedCard({
+export const AggregatedCard = memo(function AggregatedCard({
   group,
   onOpen,
   sources,
@@ -360,7 +387,7 @@ export function AggregatedCard({
                   tabIndex={0}
                   className={cn(
                     'group flex w-full min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2',
-                    'text-xs transition-all cursor-pointer',
+                    'text-xs transition-[background-color,border-color] cursor-pointer',
                     'bg-chip hover:border-accent hover:bg-accent/10',
                     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
                     isBest ? 'border-accent/50' : 'border-line',
@@ -429,7 +456,7 @@ export function AggregatedCard({
       )}
     </div>
   );
-}
+});
 
 /** 影片卡片：封面加载失败时逐级降级到占位图（未聚合的单一结果使用） */
 export function VideoCard({
@@ -553,23 +580,35 @@ export function VideoCard({
 }
 
 /** 豆瓣推荐卡片（无来源徽章，点击直接搜索） */
-export function DoubanCard({ item, onClick }: { item: { title: string; cover: string; rating?: string }; onClick: () => void }) {
+export const DoubanCard = memo(function DoubanCard({
+  item,
+  onClick,
+  onPick,
+}: {
+  item: { title: string; cover: string; rating?: string };
+  onClick?: () => void;
+  onPick?: (title: string) => void;
+}) {
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
   const [imgFailed, setImgFailed] = useState(false);
   useEffect(() => setImgFailed(false), [item.cover]);
+  const activate = () => {
+    if (onPick) onPick(item.title);
+    else onClick?.();
+  };
 
   return (
     <div
       className="card cursor-pointer hover:scale-[1.03] hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       role="button"
       tabIndex={0}
-      onClick={onClick}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           // 阻止空格触发页面滚动（AggregatedCard 已是此写法，此处对齐）
           e.preventDefault();
-          onClick();
+          activate();
         }
       }}
     >
@@ -603,4 +642,4 @@ export function DoubanCard({ item, onClick }: { item: { title: string; cover: st
       </div>
     </div>
   );
-}
+});

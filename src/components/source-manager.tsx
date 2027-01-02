@@ -223,7 +223,15 @@ const VOD_FILTERS: { id: VodFilter; label: string }[] = [
 ];
 
 function VodSourcesPanel() {
-  const store = useAppStore();
+  const envSources = useAppStore((s) => s.envSources);
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const vodFavoriteUrls = useAppStore((s) => s.vodFavoriteUrls);
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const sourceHealth = useAppStore((s) => s.sourceHealth);
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+  const setSelectedKeys = useAppStore((s) => s.setSelectedKeys);
+  const addCustomApi = useAppStore((s) => s.addCustomApi);
+  const updateCustomApi = useAppStore((s) => s.updateCustomApi);
   const { toast } = useToast();
   const [editing, setEditing] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -231,11 +239,11 @@ function VodSourcesPanel() {
   const { tests, runTest } = useSourceTests();
   const { progress, probe, cancel, isProbing } = useSourceProbe();
 
-  const envKeys = useMemo(() => new Set(store.envSources.map((s) => s.key)), [store.envSources]);
-  const all = useMemo(() => [...store.envSources, ...store.customAPIs], [store.envSources, store.customAPIs]);
+  const envKeys = useMemo(() => new Set(envSources.map((s) => s.key)), [envSources]);
+  const all = useMemo(() => [...envSources, ...customAPIs], [envSources, customAPIs]);
   const favUrlSet = useMemo(
-    () => new Set(store.vodFavoriteUrls.map(normalizeSourceUrl)),
-    [store.vodFavoriteUrls]
+    () => new Set(vodFavoriteUrls.map(normalizeSourceUrl)),
+    [vodFavoriteUrls]
   );
 
   const filtered = useMemo(() => {
@@ -245,8 +253,8 @@ function VodSourcesPanel() {
         const fromSub = s.key.startsWith('sub_');
         if (filter === 'fav' && !favUrlSet.has(normalizeSourceUrl(s.url))) return false;
         // 已启用 = 勾选中且当前未被自动停用（即真正在参与搜索的源）
-        if (filter === 'enabled' && !(store.selectedKeys.includes(s.key) && !isSourceDisabled(store, s.key))) return false;
-        if (filter === 'disabled' && !isSourceDisabled(store, s.key)) return false;
+        if (filter === 'enabled' && !(selectedKeys.includes(s.key) && !isSourceDisabled({ sourceHealth }, s.key))) return false;
+        if (filter === 'disabled' && !isSourceDisabled({ sourceHealth }, s.key)) return false;
         if (filter === 'sub' && !fromSub) return false;
         // 手动添加 = 既非订阅导入、也非部署者预置
         if (filter === 'manual' && (fromSub || envKeys.has(s.key))) return false;
@@ -256,20 +264,20 @@ function VodSourcesPanel() {
       .map((s, index) => ({ s, index, fav: favUrlSet.has(normalizeSourceUrl(s.url)) ? 1 : 0 }))
       .sort((a, b) => b.fav - a.fav || a.index - b.index)
       .map((entry) => entry.s);
-  }, [all, query, filter, store, envKeys, favUrlSet]);
+  }, [all, query, filter, selectedKeys, sourceHealth, envKeys, favUrlSet]);
 
   const visibleKeys = filtered.map((s) => s.key);
-  const allSelected = visibleKeys.length > 0 && visibleKeys.every((k) => store.selectedKeys.includes(k));
+  const allSelected = visibleKeys.length > 0 && visibleKeys.every((k) => selectedKeys.includes(k));
 
   const toggleAll = () => {
     if (allSelected) {
-      store.setSelectedKeys(store.selectedKeys.filter((k) => !visibleKeys.includes(k)));
+      setSelectedKeys(selectedKeys.filter((k) => !visibleKeys.includes(k)));
       return;
     }
     // 成人过滤开启时成人源不可勾选，与行内复选框保持一致
-    const eligible = filtered.filter((s) => !(s.isAdult && store.yellowFilter)).map((s) => s.key);
+    const eligible = filtered.filter((s) => !(s.isAdult && yellowFilter)).map((s) => s.key);
     const skipped = filtered.length - eligible.length;
-    store.setSelectedKeys([...new Set([...store.selectedKeys, ...eligible])]);
+    setSelectedKeys([...new Set([...selectedKeys, ...eligible])]);
     if (skipped > 0) toast(`已启用 ${eligible.length} 个；${skipped} 个成人源因过滤开启被跳过`, 'info');
   };
 
@@ -285,19 +293,19 @@ function VodSourcesPanel() {
 
   /** 一键恢复被自动停用的源（仅「已停用」筛选下提供） */
   const restoreAll = () => {
-    const keys = filtered.filter((s) => isSourceDisabled(store, s.key)).map((s) => s.key);
+    const keys = filtered.filter((s) => isSourceDisabled({ sourceHealth }, s.key)).map((s) => s.key);
     if (keys.length === 0) return;
     useAppStore.getState().clearSourceHealthMany(keys);
     toast(`已恢复 ${keys.length} 个源`, 'success');
   };
 
-  const empty = store.envSources.length === 0 && store.customAPIs.length === 0;
+  const empty = envSources.length === 0 && customAPIs.length === 0;
 
   return (
     <section>
       <SectionTitle
         title="点播源"
-        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => store.selectedKeys.includes(s.key)).length}`}
+        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => selectedKeys.includes(s.key)).length}`}
         extra={
           <button className="btn-primary btn-sm" onClick={() => setEditing('__new__')}>
             <Icon name="plus" className="w-3.5 h-3.5" />
@@ -310,7 +318,7 @@ function VodSourcesPanel() {
         visible={editing === '__new__'}
         onCancel={() => setEditing(null)}
         onSubmit={(data) => {
-          store.addCustomApi(data);
+          addCustomApi(data);
           setEditing(null);
         }}
       />
@@ -396,7 +404,7 @@ function VodSourcesPanel() {
                   onEdit={setEditing}
                   onCancelEdit={() => setEditing(null)}
                   onUpdate={(data) => {
-                    store.updateCustomApi(source.key, data);
+                    updateCustomApi(source.key, data);
                     setEditing(null);
                   }}
                   testState={tests[source.key]}
@@ -586,10 +594,18 @@ function VodSourceRow({
 // —— 偏好设置面板 ——
 
 function PlaybackPanel() {
-  const store = useAppStore();
+  const skipMarks = useAppStore((s) => s.skipMarks);
+  const adFilter = useAppStore((s) => s.adFilter);
+  const autoplayNext = useAppStore((s) => s.autoplayNext);
+  const autoSkipSegments = useAppStore((s) => s.autoSkipSegments);
+  const autoSkipOpeningSeconds = useAppStore((s) => s.autoSkipOpeningSeconds);
+  const volumeBoost = useAppStore((s) => s.volumeBoost);
+  const miniProgressBar = useAppStore((s) => s.miniProgressBar);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const clearAllSkipMarks = useAppStore((s) => s.clearAllSkipMarks);
   const { toast } = useToast();
   const [clearMarksOpen, setClearMarksOpen] = useState(false);
-  const markCount = Object.keys(store.skipMarks).length;
+  const markCount = Object.keys(skipMarks).length;
   return (
     <section>
       <SectionTitle title="播放与过滤" />
@@ -597,36 +613,36 @@ function PlaybackPanel() {
         <ToggleRow
           label="广告切片过滤"
           description="剔除播放列表中的广告分片段落（按分片 URL 特征、片头插入与首段前短广告、长片间超短中插识别，不动 DISCONTINUITY 时间轴）"
-          checked={store.adFilter}
-          onChange={(v) => store.updateSettings({ adFilter: v })}
+          checked={adFilter}
+          onChange={(v) => updateSettings({ adFilter: v })}
         />
         <ToggleRow
           label="自动连播"
           description="单集播放结束后自动播放下一集"
-          checked={store.autoplayNext}
-          onChange={(v) => store.updateSettings({ autoplayNext: v })}
+          checked={autoplayNext}
+          onChange={(v) => updateSettings({ autoplayNext: v })}
         />
         <ToggleRow
           label="自动跳过片段"
           description="命中片头/中段标记时跳到片段末尾，命中片尾标记时结束本集（是否连播下一集由「自动连播」决定）；关闭后三类都只显示跳过按钮（标记在播放页「跳过标记」中设置）"
-          checked={store.autoSkipSegments}
-          onChange={(v) => store.updateSettings({ autoSkipSegments: v })}
+          checked={autoSkipSegments}
+          onChange={(v) => updateSettings({ autoSkipSegments: v })}
         />
         <OpeningAdSkipRow
-          seconds={store.autoSkipOpeningSeconds}
-          onChange={(v) => store.updateSettings({ autoSkipOpeningSeconds: v })}
+          seconds={autoSkipOpeningSeconds}
+          onChange={(v) => updateSettings({ autoSkipOpeningSeconds: v })}
         />
         <ToggleRow
           label="音量增强"
           description="音量拉到 100% 仍偏小时用：经 Web Audio 增益链把输出再放大约 1.8 倍并软限幅防破音。增益与音量滑块相乘，会让所有档位的响度整体抬高，故默认关闭。跨域直连且未开启 CORS 的直播流受浏览器限制不生效（走代理或 hls.js 的源正常）"
-          checked={store.volumeBoost}
-          onChange={(v) => store.updateSettings({ volumeBoost: v })}
+          checked={volumeBoost}
+          onChange={(v) => updateSettings({ volumeBoost: v })}
         />
         <ToggleRow
           label="底部细进度条"
           description="控制栏收起后，在画面底边常驻一条 3px 进度线，不开控件也能瞄一眼进度。关闭后鼠标移开即完全隐藏（全屏观影不留任何控件），需要看进度时把鼠标移回画面即可"
-          checked={store.miniProgressBar}
-          onChange={(v) => store.updateSettings({ miniProgressBar: v })}
+          checked={miniProgressBar}
+          onChange={(v) => updateSettings({ miniProgressBar: v })}
         />
       </div>
 
@@ -650,7 +666,7 @@ function PlaybackPanel() {
         confirmLabel="清除全部"
         onCancel={() => setClearMarksOpen(false)}
         onConfirm={() => {
-          store.clearAllSkipMarks();
+          clearAllSkipMarks();
           setClearMarksOpen(false);
           toast('已清除全部跳过片段标记', 'success');
         }}
@@ -803,8 +819,8 @@ function VideoCachePanel() {
 }
 
 function ImagePanel() {
-  const store = useAppStore();
-  const mode = store.imageProxyMode;
+  const mode = useAppStore((s) => s.imageProxyMode);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const description: Record<'direct' | 'proxy' | 'custom', string> = {
     direct: '原站直连；豆瓣封面自动换公共镜像，仍失败回退内置代理。最省服务器流量',
     proxy: '封面优先经本站服务器转发并伪装来源，失败自动回退公共镜像/直连。最稳定，消耗服务器流量',
@@ -818,7 +834,7 @@ function ImagePanel() {
           label="加载方式"
           value={mode}
           description={description[mode]}
-          onChange={(v) => store.updateSettings({ imageProxyMode: v as 'direct' | 'proxy' | 'custom' })}
+          onChange={(v) => updateSettings({ imageProxyMode: v as 'direct' | 'proxy' | 'custom' })}
           options={[
             { value: 'direct', label: '直连优先', hint: '最省服务器流量' },
             { value: 'proxy', label: '内置代理', hint: '最稳定' },
@@ -861,7 +877,10 @@ function CustomProxyInput() {
 }
 
 function HomePanel() {
-  const store = useAppStore();
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+  const doubanEnabled = useAppStore((s) => s.doubanEnabled);
+  const recommendSource = useAppStore((s) => s.recommendSource);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   return (
     <section>
       <SectionTitle title="首页与内容过滤" />
@@ -869,19 +888,19 @@ function HomePanel() {
         <ToggleRow
           label="成人内容过滤"
           description="过滤“伦理片”等分类的结果"
-          checked={store.yellowFilter}
-          onChange={(v) => store.updateSettings({ yellowFilter: v })}
+          checked={yellowFilter}
+          onChange={(v) => updateSettings({ yellowFilter: v })}
         />
         <ToggleRow
           label="首页推荐"
           description="在首页展示推荐内容"
-          checked={store.doubanEnabled}
-          onChange={(v) => store.updateSettings({ doubanEnabled: v })}
+          checked={doubanEnabled}
+          onChange={(v) => updateSettings({ doubanEnabled: v })}
         />
         <SelectRow
           label="推荐数据源"
-          value={store.recommendSource}
-          onChange={(v) => store.updateSettings({ recommendSource: v as 'douban' | 'bangumi' | 'hot-list' })}
+          value={recommendSource}
+          onChange={(v) => updateSettings({ recommendSource: v as 'douban' | 'bangumi' | 'hot-list' })}
           options={[
             { value: 'douban', label: '豆瓣', hint: '热门电影与剧集' },
             { value: 'bangumi', label: 'Bangumi', hint: '每日新番放送（免 key）' },
@@ -916,7 +935,16 @@ const REFRESH_OPTIONS: DropdownOption[] = [
  * - 分享：把当前点播源 + 直播源导出为同格式 JSON 文件，托管到任意位置即可被他人订阅。
  */
 function SourceSubscriptions() {
-  const store = useAppStore();
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const envSources = useAppStore((s) => s.envSources);
+  const sourceHealth = useAppStore((s) => s.sourceHealth);
+  const liveEnvSources = useAppStore((s) => s.liveEnvSources);
+  const liveSubscriptions = useAppStore((s) => s.liveSubscriptions);
+  const liveSelectedUrls = useAppStore((s) => s.liveSelectedUrls);
+  const subscriptions = useAppStore((s) => s.subscriptions);
+  const setSubscriptionRefreshDays = useAppStore((s) => s.setSubscriptionRefreshDays);
+  const setSubscriptionEnabled = useAppStore((s) => s.setSubscriptionEnabled);
   const { toast } = useToast();
   const [subUrl, setSubUrl] = useState('');
   // 每个订阅独立的同步状态，允许多个订阅并行同步（此前单值状态会串台）
@@ -972,9 +1000,9 @@ function SourceSubscriptions() {
    */
   const publish = async () => {
     const seen = new Set<string>();
-    const sources = store.selectedKeys
-      .map((key) => resolveSource(store, key))
-      .filter((s): s is SourceConfig => !!s && validateSourceUrl(s.url) && !isSourceDisabled(store, s.key))
+    const sources = selectedKeys
+      .map((key) => resolveSource({ customAPIs, envSources }, key))
+      .filter((s): s is SourceConfig => !!s && validateSourceUrl(s.url) && !isSourceDisabled({ sourceHealth }, s.key))
       .filter((s) => {
         const key = s.url.replace(/\/+$/, '');
         if (seen.has(key)) return false;
@@ -984,8 +1012,8 @@ function SourceSubscriptions() {
       .map(({ name, url }) => ({ name, url }));
 
     const liveSeen = new Set<string>();
-    const liveSources = allLiveSources(store)
-      .filter((s) => store.liveSelectedUrls.includes(s.url))
+    const liveSources = allLiveSources({ liveEnvSources, liveSubscriptions })
+      .filter((s) => liveSelectedUrls.includes(s.url))
       .filter((s) => {
         if (liveSeen.has(s.url)) return false;
         liveSeen.add(s.url);
@@ -1018,7 +1046,7 @@ function SourceSubscriptions() {
   };
 
   const exportSources = () => {
-    const all = [...store.envSources, ...store.customAPIs];
+    const all = [...envSources, ...customAPIs];
     const seen = new Set<string>();
     const sources = all
       .filter((s) => {
@@ -1031,7 +1059,7 @@ function SourceSubscriptions() {
 
     // 直播源：预置 + 手动 + 订阅导入，按 URL 去重
     const liveSeen = new Set<string>();
-    const liveSources = [...store.liveEnvSources, ...store.liveSubscriptions]
+    const liveSources = [...liveEnvSources, ...liveSubscriptions]
       .filter((s) => {
         if (liveSeen.has(s.url)) return false;
         liveSeen.add(s.url);
@@ -1053,8 +1081,8 @@ function SourceSubscriptions() {
   const deleteImpact = (url: string) => {
     const prefix = subKeyPrefix(url);
     return {
-      vod: store.customAPIs.filter((a) => keyBelongsToSubscription(a.key, prefix)).length,
-      live: store.liveSubscriptions.filter((s) => s.fromSubscriptions.includes(url)).length,
+      vod: customAPIs.filter((a) => keyBelongsToSubscription(a.key, prefix)).length,
+      live: liveSubscriptions.filter((s) => s.fromSubscriptions.includes(url)).length,
     };
   };
 
@@ -1068,7 +1096,7 @@ function SourceSubscriptions() {
               className="btn-ghost btn-sm"
               onClick={exportSources}
               disabled={
-                store.customAPIs.length + store.envSources.length + store.liveSubscriptions.length + store.liveEnvSources.length ===
+                customAPIs.length + envSources.length + liveSubscriptions.length + liveEnvSources.length ===
                 0
               }
             >
@@ -1135,16 +1163,16 @@ function SourceSubscriptions() {
           {syncing.size > 0 ? '同步中…' : '订阅'}
         </button>
       </div>
-      {store.subscriptions.length === 0 ? (
+      {subscriptions.length === 0 ? (
         <p className="text-xs text-faint">
           一份订阅可同时下发点播源与直播源，支持 LibreTV 源列表与 TVBOX 配置（仅导入可直接使用的接口，Spider 类站点自动跳过）；
           「导出数据源」生成的 JSON 托管到任意 URL 即可分享给他人订阅。
         </p>
       ) : (
         <ul className="space-y-2">
-          {store.subscriptions.map((sub) => {
-            const vodCount = store.customAPIs.filter((a) => keyBelongsToSubscription(a.key, subKeyPrefix(sub.url))).length;
-            const liveCount = store.liveSubscriptions.filter((s) => s.fromSubscriptions.includes(sub.url)).length;
+          {subscriptions.map((sub) => {
+            const vodCount = customAPIs.filter((a) => keyBelongsToSubscription(a.key, subKeyPrefix(sub.url))).length;
+            const liveCount = liveSubscriptions.filter((s) => s.fromSubscriptions.includes(sub.url)).length;
             const isSyncing = syncing.has(sub.url);
             // 自动刷新状态：暂停（连续失败触顶）> 距下次刷新 > 未设周期不提示
             const paused = Boolean(
@@ -1198,7 +1226,7 @@ function SourceSubscriptions() {
                       <Dropdown
                         value={sub.refreshDays ? String(sub.refreshDays) : 'off'}
                         onChange={(v) =>
-                          store.setSubscriptionRefreshDays(sub.url, v === 'off' ? undefined : Number(v))
+                          setSubscriptionRefreshDays(sub.url, v === 'off' ? undefined : Number(v))
                         }
                         options={REFRESH_OPTIONS}
                         ariaLabel="自动刷新周期"
@@ -1217,7 +1245,7 @@ function SourceSubscriptions() {
                   </div>
                   <Switch
                     checked={sub.enabled !== false}
-                    onChange={(v) => store.setSubscriptionEnabled(sub.url, v)}
+                    onChange={(v) => setSubscriptionEnabled(sub.url, v)}
                     label={sub.enabled === false ? '启用该订阅' : '停用该订阅'}
                     title={
                       sub.enabled === false

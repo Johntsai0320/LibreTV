@@ -1,13 +1,20 @@
 'use client';
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
-import { DetailModal } from '@/components/detail-modal';
-import { AggregatedCard, aggregateResults } from '@/components/video-card';
+import {
+  AggregatedCard,
+  aggregateResults,
+  appendToAggregateMap,
+  buildGroupsFromMap,
+  type AggregateBucket,
+  type AggregatedGroup,
+} from '@/components/video-card';
 import { useBatchQualityProbe } from '@/components/use-quality-probe';
 import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
 import { api } from '@/lib/client-api';
@@ -34,7 +41,13 @@ import { EmptyState } from '@/components/states';
 import { Icon } from '@/components/icon';
 import { SiteFooter } from '@/components/site-footer';
 
+const DetailModal = dynamic(
+  () => import('@/components/detail-modal').then((m) => m.DetailModal),
+  { ssr: false }
+);
+
 const EMPTY_QUALITY_MAP: Record<string, QualityEntry> = {};
+const EMPTY_GROUPS: AggregatedGroup[] = [];
 
 /**
  * 首页：搜索（URL ?s= 驱动，可后退/分享）+ 豆瓣推荐。
@@ -44,6 +57,8 @@ const EMPTY_QUALITY_MAP: Record<string, QualityEntry> = {};
 const RESULT_PAGE_SIZE = 60;
 /** 触发筛选或质量排序时自动批量探测的条数上限，避免宽泛搜索一次性发出过多请求 */
 const AUTO_BATCH_PROBE_LIMIT = 120;
+/** 流式搜索增量聚合的批处理间隔：避免每个源到达都全量重建分组与重渲染 */
+const STREAM_FLUSH_MS = 100;
 
 export default function HomePage() {
   return (
@@ -68,11 +83,70 @@ function HomeContent() {
   const subscriptions = useAppStore((s) => s.subscriptions);
   const [input, setInput] = useState(urlQuery);
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
-  /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
-  const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
+  /** 流式搜索增量聚合快照（100ms 批量刷新，避免逐源全量重算） */
+  const [streamSnapshot, setStreamSnapshot] = useState<{
+    doneCount: number;
+    resultCount: number;
+    groups: AggregatedGroup[];
+    failures: { sourceKey: string; error: string; timedOut?: boolean }[];
+  }>({ doneCount: 0, resultCount: 0, groups: [], failures: [] });
+  const streamMapRef = useRef<Map<string, AggregateBucket>>(new Map());
+  const streamPendingRef = useRef<SourceSearchOutcome[]>([]);
+  const streamStatsRef = useRef<{
+    doneCount: number;
+    resultCount: number;
+    failures: { sourceKey: string; error: string; timedOut?: boolean }[];
+  }>({ doneCount: 0, resultCount: 0, failures: [] });
+  const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const favKeys = useLiveQuery(() => db.favorites.toCollection().primaryKeys(), [], [] as string[]);
   const favoriteIds = useMemo(() => new Set(favKeys.map(String)), [favKeys]);
+
+  const clearStreamTimer = useCallback(() => {
+    if (streamTimerRef.current) {
+      clearTimeout(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+  }, []);
+
+  const resetStreamState = useCallback(() => {
+    clearStreamTimer();
+    streamMapRef.current = new Map();
+    streamPendingRef.current = [];
+    streamStatsRef.current = { doneCount: 0, resultCount: 0, failures: [] };
+    setStreamSnapshot({ doneCount: 0, resultCount: 0, groups: [], failures: [] });
+  }, [clearStreamTimer]);
+
+  const flushStreamBatch = useCallback(() => {
+    streamTimerRef.current = null;
+    const batch = streamPendingRef.current;
+    if (batch.length === 0) return;
+    streamPendingRef.current = [];
+    const map = streamMapRef.current;
+    const stats = streamStatsRef.current;
+    for (const outcome of batch) {
+      stats.doneCount += 1;
+      if (outcome.list.length > 0) {
+        stats.resultCount += outcome.list.length;
+        appendToAggregateMap(map, outcome.list);
+      }
+      if (!outcome.ok) {
+        stats.failures.push({
+          sourceKey: outcome.sourceKey,
+          error: outcome.error || '请求失败',
+          timedOut: outcome.timedOut,
+        });
+      }
+    }
+    setStreamSnapshot({
+      doneCount: stats.doneCount,
+      resultCount: stats.resultCount,
+      groups: buildGroupsFromMap(map),
+      failures: [...stats.failures],
+    });
+  }, []);
+
+  useEffect(() => () => clearStreamTimer(), [clearStreamTimer]);
 
   // URL 驱动搜索：?s= 变化时回填输入框
   useEffect(() => {
@@ -150,17 +224,22 @@ function HomeContent() {
     queryKey: ['search', urlQuery, selectedKeys, yellowFilter],
     // 与 runSearch 的截断规则保持一致：顶栏搜索 / 手动构造长链接不会绕过上限
     queryFn: async ({ signal }) => {
-      setStreamedOutcomes([]);
+      resetStreamState();
       const settledOutcomes: SourceSearchOutcome[] = [];
       const res = await api.search(urlQuery.slice(0, 100), selectedSources, yellowFilter, {
         signal,
-        // 逐源结算即更新：结果边搜边渲染；健康度统一在整批结束后批量写入，
+        // 逐源结算先入缓冲，每 100ms 增量聚合刷新一次；健康度统一在整批结束后批量写入，
         // 以便防雪崩保护识别「整批全超时/全失败」场景并避免流式期间反复写盘
         onSource: (outcome) => {
           settledOutcomes.push(outcome);
-          setStreamedOutcomes((prev) => [...prev, outcome]);
+          streamPendingRef.current.push(outcome);
+          if (!streamTimerRef.current) {
+            streamTimerRef.current = setTimeout(flushStreamBatch, STREAM_FLUSH_MS);
+          }
         },
       });
+      clearStreamTimer();
+      flushStreamBatch();
       if (!signal.aborted) {
         const failMap = new Map(res.failures.map((f) => [f.sourceKey, f]));
         const batchOutcomes: SourceSearchOutcome[] =
@@ -196,7 +275,7 @@ function HomeContent() {
   // 最近搜索改为搜索框下拉（聚焦展开、按输入过滤），不再常驻首屏
   const searchHistory = useSearchHistory(input);
 
-  const runSearch = (q: string) => {
+  const runSearch = useCallback((q: string) => {
     const query = q.trim().slice(0, 100);
     if (!query) {
       toast('请输入搜索内容', 'info');
@@ -222,7 +301,8 @@ function HomeContent() {
     }
     router.push(`/?s=${encodeURIComponent(query)}`, { scroll: false });
     searchHistory.record(query);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabledSources.length, router, searchHistory.record, selectedSources.length, toast]);
 
   const pickHistory = (text: string) => {
     setInput(text);
@@ -230,23 +310,24 @@ function HomeContent() {
     runSearch(text);
   };
 
+  const handleOpenDetail = useCallback((item: SearchResultItem) => {
+    setDetailItem(item);
+  }, []);
+
+  const handlePickRecommend = useCallback((title: string) => {
+    setInput(title);
+    runSearch(title);
+  }, [runSearch]);
+
   const isSearching = Boolean(urlQuery) && searchQuery.isFetching && !searchQuery.data;
-  // 聚合数据未就绪时，用已结算源的结果增量渲染（健康源不再等坏源超时）
-  const streamedList = useMemo(
-    () => streamedOutcomes.flatMap((o) => o.list),
-    [streamedOutcomes]
+  const resultCount = searchQuery.data ? searchQuery.data.list.length : (isSearching ? streamSnapshot.resultCount : 0);
+  const failures = searchQuery.data?.failures ?? streamSnapshot.failures;
+  // 跨源同名聚合：完成后按最终排序列表聚合；流式期间直接复用 100ms 批量增量聚合快照
+  const finalGroups = useMemo(
+    () => (searchQuery.data ? aggregateResults(searchQuery.data.list) : null),
+    [searchQuery.data]
   );
-  const list = useMemo(
-    () => searchQuery.data?.list ?? (isSearching ? streamedList : []),
-    [searchQuery.data, isSearching, streamedList]
-  );
-  const failures =
-    searchQuery.data?.failures ??
-    streamedOutcomes
-      .filter((o) => !o.ok)
-      .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
-  // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
-  const groups = useMemo(() => aggregateResults(list), [list]);
+  const groups = finalGroups ?? (isSearching ? streamSnapshot.groups : EMPTY_GROUPS);
 
   const [categoryFilter, setCategoryFilter] = useState<VideoCategory | 'all'>('all');
   const [subTypeFilter, setSubTypeFilter] = useState<string | 'all'>('all');
@@ -517,12 +598,12 @@ function HomeContent() {
                 “<span className="text-content">{urlQuery}</span>” 的搜索结果
                 {isSearching ? (
                   <span className="text-faint">
-                    （已就绪 {streamedOutcomes.length}/{selectedSources.length} 个源…）
+                    （已就绪 {streamSnapshot.doneCount}/{selectedSources.length} 个源…）
                   </span>
                 ) : (
                   searchQuery.data && (
                     <span className="text-faint">
-                      （{groups.length} 部影片 · {list.length} 条结果
+                      （{groups.length} 部影片 · {resultCount} 条结果
                       {(hasCategoryFilter || hasQualityFilter) && ` · 已筛选 ${filteredGroups.length} 部`}
                       {failures.length > 0 && `，${failures.length} 个源失败`}）
                     </span>
@@ -581,7 +662,7 @@ function HomeContent() {
               ) : (
                 <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
               )
-            ) : list.length > 0 ? (
+            ) : resultCount > 0 ? (
               <>
                 {/* 影片类别筛选栏 */}
                 {hasCategoryBar && (
@@ -807,12 +888,12 @@ function HomeContent() {
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
                       {visibleGroups.map((group) => (
                         <AggregatedCard
-                          key={group.key}
+                          key={group.id}
                           group={group}
                           sources={selectedSources}
                           favoriteIds={favoriteIds}
                           qualityEpoch={qualityEpoch}
-                          onOpen={(item) => setDetailItem(item)}
+                          onOpen={handleOpenDetail}
                         />
                       ))}
                     </div>
@@ -844,18 +925,13 @@ function HomeContent() {
 
         {/* 首页推荐（有搜索时隐藏） */}
         {!urlQuery && (
-          <RecommendSection
-            onPick={(title) => {
-              setInput(title);
-              runSearch(title);
-            }}
-          />
+          <RecommendSection onPick={handlePickRecommend} />
         )}
       </main>
 
       <SiteFooter />
 
-      <DetailModal item={detailItem} onClose={() => setDetailItem(null)} />
+      {detailItem && <DetailModal item={detailItem} onClose={() => setDetailItem(null)} />}
     </div>
   );
 }

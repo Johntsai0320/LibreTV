@@ -8,7 +8,7 @@ import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from './cms-parse
 import { fetchUpstream } from './fetch-utils';
 import { stripAdGroups } from './m3u8';
 import { inferHeightFromBitrate } from './quality';
-import { checkUpstreamAllowed } from './ssrf';
+import { isValidProxyUrl } from './ssrf';
 import type { QualityProbeItem, QualityProbeResult, SourceConfig } from './types';
 
 /**
@@ -234,8 +234,7 @@ async function fetchBytesPrefix(
   source: SourceConfig,
   signal: AbortSignal
 ): Promise<Uint8Array | undefined> {
-  const verdict = await checkUpstreamAllowed(url);
-  if (!verdict.ok) return undefined;
+  if (!isValidProxyUrl(url)) return undefined;
   const res = await fetchUpstream(url, {
     timeoutMs: 6000,
     headers: probeHeaders(source),
@@ -310,8 +309,7 @@ async function fetchEpisodes(
   // detail 缺失时用接口地址的 origin 推导详情页根地址（与 /api/detail 的推导口径一致）
   const detailRoot = (source.detail || originOf(source.url)).replace(/\/+$/, '');
   if (!/^https?:\/\//.test(detailRoot)) return { episodes: [] };
-  const verdict = await checkUpstreamAllowed(detailRoot);
-  if (!verdict.ok) return { episodes: [] };
+  if (!isValidProxyUrl(detailRoot)) return { episodes: [] };
   const detailRes = await fetchUpstream(`${detailRoot}/index.php/vod/detail/id/${id}.html`, {
     timeoutMs: 6000,
     headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
@@ -385,8 +383,9 @@ export async function probeQuality(item: QualityProbeItem, signal?: AbortSignal)
   if (!/^https?:\/\//.test(source.url || '') || !/^[\w-]+$/.test(id)) {
     return { ...base, error: '无效的源或影片 ID' };
   }
-  const verdict = await checkUpstreamAllowed(source.url);
-  if (!verdict.ok) return { ...base, error: verdict.reason };
+  if (!isValidProxyUrl(source.url)) {
+    return { ...base, error: '目标地址不在允许范围内（仅支持公网 http/https）' };
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new DOMException('画质探测超时', 'TimeoutError')), QUALITY_PROBE_TIMEOUT_MS);

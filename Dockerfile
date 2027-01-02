@@ -1,14 +1,18 @@
+# syntax=docker/dockerfile:1
+
 # ---- 构建阶段 ----
 FROM node:22-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 COPY . .
 ENV DOCKER_BUILD=1
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build
+RUN --mount=type=cache,target=/app/.next/cache npm run build
+# 本项目 images.unoptimized 且不使用 next/image，剔除可选原生模块 sharp/@img 减小镜像体积
+RUN rm -rf .next/standalone/node_modules/sharp .next/standalone/node_modules/@img
 
 # ---- 运行阶段 ----
 FROM node:22-alpine AS runner
